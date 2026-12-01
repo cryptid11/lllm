@@ -16,6 +16,7 @@ import codecs
 import fnmatch
 import getpass
 import http.client
+import io
 import json
 import os
 import platform
@@ -79,6 +80,19 @@ DEFAULT_CONFIG = {
         # Seconds to wait for Pi to stop after an abort before killing it.
         "abort_grace": 10,
     },
+    # Image sessions: each message describes a picture to generate, or how to edit an attached one.
+    "image": {
+        "enabled": False,
+        # Hugging Face Inference Provider; the token comes from ~/.cache/huggingface/token or HF_TOKEN.
+        "provider": "fal-ai",
+        "default_model": "qwen-image",
+        # Name shown in the app -> the Hugging Face models that generate and edit.
+        "models": {"qwen-image": {"generate": "Qwen/Qwen-Image", "edit": "Qwen/Qwen-Image-Edit-2511"}},
+        "dir": "~/.local/share/lllm/images",
+        "timeout": 300,
+        # "huggingface", or "test" for fake images in the test suite.
+        "backend": "huggingface",
+    },
     "agent": {
         # New sessions get tools (shell, files) on this machine.
         "enabled": True,
@@ -126,6 +140,7 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         cfg["agent"] = {**DEFAULT_CONFIG["agent"], **(user.get("agent") or {})}
         cfg["pi"] = {**DEFAULT_CONFIG["pi"], **(user.get("pi") or {})}
         cfg["opencode"] = {**DEFAULT_CONFIG["opencode"], **(user.get("opencode") or {})}
+        cfg["image"] = {**DEFAULT_CONFIG["image"], **(user.get("image") or {})}
     return cfg
 
 
@@ -787,6 +802,57 @@ def pi_assistant(msg):
             calls.append({"id": block.get("id"), "type": "function",
                           "function": {"name": block.get("name"), "arguments": json.dumps(block.get("arguments") or {})}})
     return "".join(text), "".join(thinking), calls
+
+
+# --------------------------------------------------------------------------- images
+
+IMAGE_NAME_RE = re.compile(r"^img-[0-9]{1,6}\.(png|jpg|webp)$")
+IMAGE_MIME = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
+MAX_IMAGE_UPLOAD = 15_000_000
+# A 1x1 PNG, for the "test" backend.
+TEST_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+
+def _image_ext(data):
+    if data.startswith(b"\x89PNG"):
+        return "png"
+    if data.startswith(b"\xff\xd8"):
+        return "jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    raise RelayError("attachments must be PNG, JPEG or WebP images")
+
+
+def _short_error(e):
+    lines = [line.strip() for line in str(e).splitlines() if line.strip() and not line.startswith("For more")]
+    text = lines[0] if lines else type(e).__name__
+    if len(lines) > 1:
+        text += " " + lines[-1]
+    return text[:500]
+
+
+def generate_image(cfg, model, prompt, source=None):
+    """PNG bytes for `prompt`, editing `source` (image bytes) when given."""
+    if cfg.get("backend") == "test":
+        if "boom" in prompt:
+            raise BackendError("simulated image failure")
+        return source if source else TEST_PNG
+    try:
+        from huggingface_hub import InferenceClient
+    except ImportError:
+        raise BackendError("image generation needs huggingface_hub: pip3 install --user huggingface_hub") from None
+    client = InferenceClient(provider=cfg.get("provider") or "fal-ai", timeout=cfg.get("timeout"))
+    try:
+        if source:
+            image = client.image_to_image(source, prompt=prompt, model=model)
+        else:
+            image = client.text_to_image(prompt, model=model)
+    except Exception as e:  # HTTP and provider errors from huggingface_hub
+        raise BackendError(_short_error(e)) from None
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
 
 
 # --------------------------------------------------------------------------- sessions
@@ -1519,9 +1585,12 @@ class Engine:
     @property
     def engines(self):
         """Engines new sessions can use; the app offers a choice when there are several."""
-        if self.uses_opencode:
-            return ["opencode", self.local_engine]
-        return [self.cfg.get("engine") or "builtin"]
+        engines = ["opencode", self.local_engine] if self.uses_opencode else [self.cfg.get("engine") or "builtin"]
+        return engines + (["image"] if self.image_cfg.get("enabled") else [])
+
+    @property
+    def image_cfg(self):
+        return {**DEFAULT_CONFIG["image"], **(self.cfg.get("image") or {})}
 
     def list_sessions(self):
         """Saved sessions of every engine, newest activity first."""
@@ -1576,6 +1645,8 @@ class Engine:
         }
 
     def list_models(self, provider=None):
+        if provider == "image":
+            return {"provider": "image", "models": list(self.image_cfg.get("models") or {})}
         if provider == "opencode" or (provider is None and self.uses_opencode):
             return self.opencode.list_models()
         p = self.provider(provider)
@@ -1593,6 +1664,8 @@ class Engine:
                     engine=None):
         if engine is not None and engine not in self.engines:
             raise RelayError(f"engine must be one of {', '.join(self.engines)}")
+        if engine == "image":
+            return self._new_image_session(title, model)
         if self.uses_opencode and provider in (None, "opencode") and engine in (None, "opencode"):
             return self.opencode.new_session(title, model)
         p = self.provider(provider)
@@ -1701,7 +1774,7 @@ class Engine:
     def _placeholder(model):
         return {"role": "assistant", "content": "", "ts": time.time(), "model": model, "partial": True}
 
-    def chat(self, sid, text, emit, token):
+    def chat(self, sid, text, emit, token, images=None):
         """Run one user message to completion: model turns, and tool calls in agent sessions.
 
         Everything is saved as it happens, and the work continues if the client disconnects,
@@ -1709,6 +1782,8 @@ class Engine:
         """
         if is_opencode_id(sid):
             return self.opencode.chat(sid, text, emit, token)
+        if self.store.load(sid).get("engine") == "image":
+            return self._image_chat(sid, text, images or [], emit, token)
         if not isinstance(text, str) or not text.strip():
             raise RelayError("empty message")
         with self.store.lock:
@@ -1930,6 +2005,138 @@ class Engine:
             session["cancel_requested"] = True
             self.store.save(session, touch=False)
         return True
+
+    # ------------------------------------------------------------------ images
+
+    def _image_dir(self, sid):
+        self.store._path(sid)  # validates the id
+        return Path(self.image_cfg["dir"]).expanduser() / sid
+
+    def _new_image_session(self, title, model):
+        cfg = self.image_cfg
+        model = model or cfg.get("default_model")
+        if model not in (cfg.get("models") or {}):
+            raise RelayError(f"unknown image model: {model!r}")
+        now = time.time()
+        session = {
+            "id": time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6], "title": title or "",
+            "created": now, "updated": now, "provider": "image", "model": model, "system": None,
+            "options": {}, "agent": False, "engine": "image", "messages": [],
+        }
+        with self.store.lock:
+            self.store.save(session)
+        return session
+
+    def _new_image_name(self, sid, ext):
+        """Next free img-N.ext in the session's folder (call with the store lock held)."""
+        folder = self._image_dir(sid)
+        folder.mkdir(parents=True, exist_ok=True)
+        numbers = [int(p.name[4:].split(".")[0]) for p in folder.iterdir() if IMAGE_NAME_RE.match(p.name)]
+        return f"img-{max(numbers, default=0) + 1}.{ext}"
+
+    def _image_input(self, sid, item):
+        """An attachment ({"data": base64} or {"ref": name} of an image already in the session) -> its name."""
+        if isinstance(item, dict) and isinstance(item.get("ref"), str):
+            name = item["ref"]
+            if not IMAGE_NAME_RE.match(name) or not (self._image_dir(sid) / name).is_file():
+                raise RelayError(f"no such image in this session: {name}")
+            return name
+        if not isinstance(item, dict) or not isinstance(item.get("data"), str):
+            raise RelayError("an attachment must be {data: base64} or {ref: image name}")
+        try:
+            data = base64.b64decode(item["data"], validate=True)
+        except ValueError:
+            raise RelayError("attachment is not valid base64") from None
+        if len(data) > MAX_IMAGE_UPLOAD:
+            raise RelayError("attachment is too large (max 15 MB)")
+        name = self._new_image_name(sid, _image_ext(data))
+        (self._image_dir(sid) / name).write_bytes(data)
+        return name
+
+    def get_image(self, sid, name):
+        if not isinstance(name, str) or not IMAGE_NAME_RE.match(name):
+            raise RelayError(f"invalid image name: {name!r}")
+        try:
+            data = (self._image_dir(sid) / name).read_bytes()
+        except OSError:
+            raise RelayError(f"no such image: {name}") from None
+        return {"image": name, "mime": IMAGE_MIME[name.rsplit(".", 1)[1]], "data": base64.b64encode(data).decode()}
+
+    def _image_chat(self, sid, text, images, emit, token):
+        """Generate an image from the text, or edit the attached image with it."""
+        cfg = self.image_cfg
+        if not isinstance(text, str) or not text.strip():
+            raise RelayError("describe the image you want")
+        if not isinstance(images, list) or len(images) > 1:
+            raise RelayError("attach at most one image")
+        with self.store.lock:
+            session = self.store.load(sid)
+            if is_generating(session):
+                raise RelayError("this session is already generating an image")
+            model = session.get("model") or cfg.get("default_model")
+            spec = (cfg.get("models") or {}).get(model)
+            if not spec:
+                raise RelayError(f"unknown image model: {model!r}")
+            inputs = [self._image_input(sid, item) for item in images]
+            target = spec.get("edit" if inputs else "generate")
+            if not target:
+                raise RelayError(f"{model} cannot {'edit' if inputs else 'generate'} images")
+            user = {"role": "user", "content": text, "ts": time.time()}
+            if inputs:
+                user["images"] = inputs
+            session["messages"] += [user, self._placeholder(model)]
+            if not session.get("title"):
+                session["title"] = make_title(text)
+            session["generating"] = {"pid": os.getpid(), "since": time.time()}
+            session.pop("cancel_requested", None)
+            self.store.save(session)
+            index = len(session["messages"]) - 1
+        emit({"type": "start", "session": sid, "index": index, "model": model, "provider": "image"})
+
+        source = (self._image_dir(sid) / inputs[0]).read_bytes() if inputs else None
+        result = {}
+
+        def work():
+            try:
+                result["png"] = generate_image(cfg, target, text, source)
+            except BackendError as e:
+                result["error"] = str(e)
+            except Exception as e:
+                result["error"] = f"{type(e).__name__}: {e}"
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        stop = StopCheck(self.store, sid, token)
+        started = time.monotonic()
+        status, error, produced = "done", None, []
+        while worker.is_alive():
+            worker.join(0.3)
+            if stop():
+                status = "cancelled"  # the provider may still finish; the result is dropped
+                break
+        if status == "done":
+            if "error" in result:
+                status, error = "error", result["error"]
+            else:
+                with self.store.lock:
+                    try:
+                        ext = _image_ext(result["png"])
+                    except RelayError:
+                        ext = "png"
+                    name = self._new_image_name(sid, ext)
+                    (self._image_dir(sid) / name).write_bytes(result["png"])
+                produced = [name]
+        with self.store.lock:
+            session = self.store.load(sid)
+            msg = session["messages"][index]
+            msg.pop("partial", None)
+            msg["stats"] = {"wall_sec": round(time.monotonic() - started, 2)}
+            if produced:
+                msg["images"] = produced
+            self.store.save(session)
+        message = self._finish(sid, index, status, error)
+        emit({"type": "end", "status": status, "error": error, "index": index, "message": message})
+        return message
 
     # ------------------------------------------------------------------ Pi
 
@@ -2172,6 +2379,7 @@ class Engine:
             return self.opencode.delete_session(sid)
         with self.store.lock:
             self.store.delete(sid)
+        shutil.rmtree(self._image_dir(sid), ignore_errors=True)
         pi_dir = Path(self.pi_cfg["session_dir"]).expanduser()
         if pi_dir.is_dir():
             for f in pi_dir.rglob(f"*{sid}*.jsonl"):
@@ -2347,7 +2555,7 @@ class Server:
             self.active[rid] = (token, req.get("session"))
         try:
             self.engine.chat(req.get("session"), req.get("text"),
-                             lambda ev: self.send({**ev, "id": rid}), token)
+                             lambda ev: self.send({**ev, "id": rid}), token, req.get("images"))
         finally:
             with self.active_lock:
                 self.active.pop(rid, None)
@@ -2368,6 +2576,9 @@ class Server:
     def op_approve(self, rid, req):
         self.engine.approve(req.get("session"), req.get("call_id"), req.get("decision"), req.get("note"))
         return {"ok": True}
+
+    def op_get_image(self, rid, req):
+        return self.engine.get_image(req.get("session"), req.get("image"))
 
     def op_form_reply(self, rid, req):
         self.engine.reply_form(req.get("session"), req.get("form_id"), req.get("answer"))
