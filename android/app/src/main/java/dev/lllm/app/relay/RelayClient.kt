@@ -17,6 +17,7 @@ import net.schmizz.sshj.transport.TransportException
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.password.PasswordUtils
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.Closeable
@@ -196,12 +197,15 @@ class RelayClient(private val profile: Profile) : Closeable {
         }
     }
 
-    suspend fun chat(session: String, text: String): ChatStream {
+    /** [images]: attachments as {"ref": name} or {"data": base64} (image sessions). */
+    suspend fun chat(session: String, text: String, images: List<Map<String, String>> = emptyList()): ChatStream {
         val id = nextId.incrementAndGet()
         val ch = Channel<JSONObject>(Channel.UNLIMITED)
         streams[id] = ch
         try {
-            withContext(Dispatchers.IO) { write(request(id, "chat", mapOf("session" to session, "text" to text))) }
+            val fields = mutableMapOf<String, Any?>("session" to session, "text" to text)
+            if (images.isNotEmpty()) fields["images"] = JSONArray(images.map { JSONObject(it as Map<*, *>) })
+            withContext(Dispatchers.IO) { write(request(id, "chat", fields)) }
         } catch (e: Exception) {
             streams.remove(id)
             throw e

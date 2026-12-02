@@ -1,6 +1,12 @@
 package dev.lllm.app.ui
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Base64
+import android.util.LruCache
+import dev.lllm.app.data.ImageInput
+import dev.lllm.app.data.Images
 import dev.lllm.app.RelayService
 import dev.lllm.app.data.Profile
 import dev.lllm.app.data.ProfileStore
@@ -67,6 +73,8 @@ data class UiState(
     val engines: List<String> = emptyList(),
     /** The engine chosen at the top of the session list; null when there is no choice. */
     val engineTab: String? = null,
+    /** Image sessions: the picture the next message edits. */
+    val attachment: ImageInput? = null,
 ) {
     val connected get() = conn is Conn.Up
     val generating get() = generatingSince != null
@@ -271,7 +279,7 @@ class AppController(private val app: Application) {
     fun openSession(id: String) {
         _state.update {
             it.copy(screen = Screen.Chat, session = null, messages = emptyList(), generatingSince = null,
-                    pendingApproval = null, pendingForm = null, liveOutput = emptyMap())
+                    pendingApproval = null, pendingForm = null, liveOutput = emptyMap(), attachment = null)
         }
         reloadSession(id)
     }
@@ -279,9 +287,58 @@ class AppController(private val app: Application) {
     fun newSession() = withClient { c ->
         val detail = SessionDetail.from(c.call("new_session", s.engineTab?.let { mapOf("engine" to it) } ?: emptyMap()))
         _state.update {
-            it.copy(screen = Screen.Chat, session = detail, messages = emptyList(), generatingSince = null)
+            it.copy(screen = Screen.Chat, session = detail, messages = emptyList(), generatingSince = null,
+                    attachment = null)
         }
     }
+
+    // ------------------------------------------------------------------ images
+
+    private val imageCache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+    }
+
+    fun cachedImage(session: String, name: String): Bitmap? = imageCache.get("$session/$name")
+
+    private suspend fun imageBytes(session: String, name: String): Pair<ByteArray, String> {
+        val c = client ?: throw RelayException("Not connected")
+        val data = c.call("get_image", mapOf("session" to session, "image" to name), timeoutMs = 120_000)
+        val bytes = withContext(Dispatchers.Default) { Base64.decode(data.getString("data"), Base64.DEFAULT) }
+        return bytes to data.optString("mime", "image/png")
+    }
+
+    /** An image of a session, fetched from the relay once and then cached. */
+    suspend fun image(session: String, name: String): Bitmap {
+        cachedImage(session, name)?.let { return it }
+        val (bytes, _) = imageBytes(session, name)
+        val bitmap = withContext(Dispatchers.Default) { Images.decode(bytes) }
+            ?: throw RelayException("Cannot show $name")
+        imageCache.put("$session/$name", bitmap)
+        return bitmap
+    }
+
+    fun saveImage(session: String, name: String) = withClient { _ ->
+        val (bytes, mime) = imageBytes(session, name)
+        val saved = withContext(Dispatchers.IO) {
+            Images.saveToGallery(app.contentResolver, bytes, "lllm-$session-$name", mime)
+        }
+        notice(if (saved) "Saved to Pictures/lllm" else "Saving needs Android 10 or newer")
+    }
+
+    fun attachPhoto(uri: Uri) = scope.launch {
+        try {
+            val jpeg = withContext(Dispatchers.IO) { Images.shrinkForUpload(app.contentResolver, uri) }
+            _state.update { it.copy(attachment = ImageInput(jpeg = jpeg)) }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            notice("Cannot use that image: ${e.message}")
+        }
+    }
+
+    /** Edit an image already in the session with the next message. */
+    fun attachImage(name: String) = _state.update { it.copy(attachment = ImageInput(ref = name)) }
+
+    fun clearAttachment() = _state.update { it.copy(attachment = null) }
 
     fun showArchived(show: Boolean) = _state.update { it.copy(showArchived = show) }
 
@@ -397,7 +454,9 @@ class AppController(private val app: Application) {
         if (t.startsWith("/")) return command(t)
         val session = s.session ?: return false
         if (s.generating || !s.connected) return false
-        send(session.id, t)
+        val images = listOfNotNull(s.attachment)
+        _state.update { it.copy(attachment = null) }
+        send(session.id, t, images)
         return true
     }
 
@@ -452,13 +511,17 @@ class AppController(private val app: Application) {
         message(detail)?.let(::notice)
     }
 
-    private fun send(sessionId: String, text: String) = withClient { c ->
+    private fun send(sessionId: String, text: String, images: List<ImageInput> = emptyList()) = withClient { c ->
         pollJob?.cancel()
-        val stream = c.chat(sessionId, text)
+        val attachments = images.map { image ->
+            image.ref?.let { mapOf("ref" to it) } ?: mapOf("data" to Base64.encodeToString(image.jpeg, Base64.NO_WRAP))
+        }
+        val stream = c.chat(sessionId, text, attachments)
         chatId = stream.id
+        val user = ChatMessage("user", text, images = images.mapNotNull { it.ref })
         _state.update {
             it.copy(
-                messages = it.messages + ChatMessage("user", text) + ChatMessage("assistant", "", partial = true),
+                messages = it.messages + user + ChatMessage("assistant", "", partial = true),
                 generatingSince = System.currentTimeMillis(),
             )
         }

@@ -24,9 +24,10 @@ message that belongs to that request. Requests may be pipelined; replies can arr
 | `get_session`    | `session`                                                 | `{session: Session}`             |
 | `update_session` | `session`, any of `title`, `provider`, `model`, `system`, `options`, `archived` | `{session: Session}` |
 | `delete_session` | `session`                                                 | `{deleted: id}`                  |
-| `chat`           | `session`, `text`                                         | streamed events (below)          |
+| `chat`           | `session`, `text`, `images?` (image sessions: `[{data: base64}]` or `[{ref: name}]`, at most one) | streamed events (below) |
 | `cancel`         | `target` (a `chat` request id on this connection) or `session` (works from any connection) | `{cancelled: bool}` |
 | `approve`        | `session`, `call_id`, `decision` (`allow`, `allow_session`, `deny`), `note?` | `{ok}`        |
+| `get_image`      | `session`, `image` (a name from a message's `images`)     | `{image, mime, data: base64}`    |
 | `list_dirs`      | `path?` (default: home)                                   | `{path, parent, dirs: [str]}`    |
 | `form_reply`     | `session`, `form_id`, `answer` (object of field key → value); OpenCode only | `{ok}`         |
 | `form_cancel`    | `session`, `form_id`; OpenCode only                       | `{ok}`                           |
@@ -110,6 +111,14 @@ Stored messages follow the OpenAI shape: assistant messages may carry `tool_call
 While a call waits, the session has `pending_approval: {call_id, name, arguments, since}`. Since every
 connection is its own relay process, approvals and `cancel` by `session` go through the session file,
 so a client that reconnects can answer an approval (or stop the reply) started by an earlier connection.
+
+## Image sessions
+
+`engine: "image"` (offered in hello's `engines` when the relay config enables `image`): each `chat`
+generates a picture from `text`, or edits the attached image with it. Results are assistant
+messages with `images: ["img-N.png"]` and empty `content`; user messages list their attachments the
+same way. Fetch the files with `get_image`. `list_models` with `provider: "image"` lists the
+configured models (each pairs a generate model with an edit model on Hugging Face).
 
 ## OpenCode sessions
 

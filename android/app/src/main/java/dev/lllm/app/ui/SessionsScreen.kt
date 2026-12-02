@@ -225,6 +225,7 @@ private fun EngineTabs(state: UiState, vm: AppController) {
                     when (engine) {
                         "opencode" -> "OpenCode"
                         "pi" -> "Pi"
+                        "image" -> "Images"
                         else -> "Built-in"
                     },
                     color = if (selected) Palette.Bg else Palette.Dim, fontSize = 14.sp,

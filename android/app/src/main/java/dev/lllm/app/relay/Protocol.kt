@@ -198,6 +198,8 @@ data class ChatMessage(
     val ok: Boolean? = null,
     /** How the call was cleared: auto, allow, allow_session, deny, timeout or cancelled. */
     val approval: String? = null,
+    /** Image sessions: pictures attached to (user) or produced by (assistant) this message. */
+    val images: List<String> = emptyList(),
 ) {
     val isUser get() = role == "user"
     val isTool get() = role == "tool"
@@ -219,6 +221,7 @@ data class ChatMessage(
                 toolCallId = o.str("tool_call_id"),
                 ok = if (o.has("ok")) o.optBoolean("ok") else null,
                 approval = o.str("approval"),
+                images = o.optJSONArray("images")?.strings().orEmpty(),
             )
         }
     }

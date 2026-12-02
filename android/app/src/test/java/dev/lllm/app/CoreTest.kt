@@ -83,6 +83,13 @@ class CoreTest {
     }
 
     @Test
+    fun parsesImageMessages() {
+        val m = ChatMessage.from(JSONObject("""{"role": "assistant", "content": "", "images": ["img-2.png"]}"""))
+        assertEquals(listOf("img-2.png"), m.images)
+        assertEquals(emptyList<String>(), ChatMessage.from(JSONObject("""{"role": "user", "content": "hi"}""")).images)
+    }
+
+    @Test
     fun engineTabFiltersSessions() {
         fun s(id: String, engine: String, archived: Boolean = false) =
             SessionSummary(id, id, 0.0, "p", "m", 0, "", false, archived, engine)

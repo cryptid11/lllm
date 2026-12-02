@@ -100,6 +100,15 @@ is opened: the phone still only uses SSH. `lllm-relay doctor` checks the connect
 - Older Pi and built-in sessions keep their engine and appear on the `local_engine` side.
 - The chat header shows the working folder; **edit folder** under the prompt changes it.
 
+### Images
+
+With `"image": {"enabled": true}` in `config.json` the app gets an **Images** tab: describe a
+picture to generate it, or tap **+** to attach a photo (or tap a result and **Edit**) to change it.
+Tap an image to view it full size or **Save** it to Pictures/lllm. Generation runs on Hugging Face
+Inference Providers with your token (`~/.cache/huggingface/token`, billed to your HF credits) and
+needs `pip3 install --user huggingface_hub` on the server. Models are configured as
+`"models": {"qwen-image": {"generate": "Qwen/Qwen-Image", "edit": "Qwen/Qwen-Image-Edit-2511"}}`.
+
 ### Agent engine: Pi
 
 With `"engine": "pi"` in `config.json`, new sessions run on [Pi](https://pi.dev) instead of the

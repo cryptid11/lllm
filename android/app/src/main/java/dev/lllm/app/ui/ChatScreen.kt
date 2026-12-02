@@ -1,5 +1,9 @@
 package dev.lllm.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,6 +15,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -30,6 +36,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,7 +62,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import dev.lllm.app.data.Images
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -82,6 +95,10 @@ fun ChatScreen(state: UiState, vm: AppController) {
     val session = state.session
     var input by rememberSaveable { mutableStateOf("") }
     var pickingFolder by remember { mutableStateOf(false) }
+    var viewing by remember { mutableStateOf<String?>(null) }
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        uri?.let(vm::attachPhoto)
+    }
     val listState = rememberLazyListState()
     var follow by remember { mutableStateOf(true) }
 
@@ -150,6 +167,8 @@ fun ChatScreen(state: UiState, vm: AppController) {
                 onModel = { vm.loadModels() },
                 onMode = { vm.cycleMode() },
                 onFolder = { pickingFolder = true },
+                vm = vm,
+                onAttach = { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             )
         },
     ) { pad ->
@@ -172,9 +191,9 @@ fun ChatScreen(state: UiState, vm: AppController) {
             itemsIndexed(state.messages) { i, m ->
                 val streaming = state.generating && i == replyIndex
                 when {
-                    m.isUser -> UserMessage(m)
+                    m.isUser -> UserMessage(m, session.id, vm) { viewing = it }
                     m.isTool -> {}
-                    else -> AssistantMessage(m, streaming, results, state.liveOutput)
+                    else -> AssistantMessage(m, streaming, results, state.liveOutput, session.id, vm) { viewing = it }
                 }
             }
             if (state.generating) item(key = "spinner") { Working(state.generatingSince ?: 0L) }
@@ -205,6 +224,15 @@ fun ChatScreen(state: UiState, vm: AppController) {
                 }
             },
             confirmButton = { TextButton(onClick = { vm.closeModels() }) { Text("Close") } },
+        )
+    }
+
+    val shown = viewing
+    if (shown != null && session != null) {
+        ImageViewer(
+            session.id, shown, vm,
+            onEdit = { vm.attachImage(shown); viewing = null },
+            onDismiss = { viewing = null },
         )
     }
 
@@ -295,7 +323,9 @@ private fun Welcome(state: UiState) {
         Text("✻ Welcome to lllm", color = Palette.Text)
         Text("  ${session.provider} · ${session.model}", color = Palette.Dim, fontSize = 12.sp)
         Text("  ${state.profile?.label}", color = Palette.Dim, fontSize = 12.sp)
-        if (session.agent) {
+        if (session.engine == "image") {
+            Text("  images · describe a picture, or attach one (+) to edit it", color = Palette.Dim, fontSize = 12.sp)
+        } else if (session.agent) {
             val engine = when (session.engine) {
                 "opencode" -> "opencode"
                 "pi" -> "pi agent"
@@ -310,16 +340,74 @@ private fun Welcome(state: UiState) {
 }
 
 @Composable
-private fun UserMessage(m: ChatMessage) {
-    SelectionContainer {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(Palette.Surface, RoundedCornerShape(6.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp)
+private fun UserMessage(m: ChatMessage, session: String, vm: AppController, onImage: (String) -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Palette.Surface, RoundedCornerShape(6.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SelectionContainer {
+            Row {
+                Text("> ", color = Palette.Dim, fontSize = 14.sp)
+                Text(m.content, color = Palette.Text, fontSize = 14.sp, lineHeight = 20.sp)
+            }
+        }
+        m.images.forEach { name ->
+            RemoteImage(session, name, vm, Modifier.width(120.dp).clickable { onImage(name) })
+        }
+    }
+}
+
+/** An image stored with the session on the server, loaded on demand. */
+@Composable
+private fun RemoteImage(session: String, name: String, vm: AppController, modifier: Modifier = Modifier) {
+    var bitmap by remember(session, name) { mutableStateOf(vm.cachedImage(session, name)) }
+    var failed by remember(session, name) { mutableStateOf<String?>(null) }
+    LaunchedEffect(session, name) {
+        if (bitmap == null) {
+            try {
+                bitmap = vm.image(session, name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed = e.message ?: "cannot load"
+            }
+        }
+    }
+    val shown = bitmap
+    when {
+        shown != null -> Image(
+            shown.asImageBitmap(), contentDescription = name,
+            modifier = modifier.aspectRatio(shown.width.toFloat() / shown.height).clip(RoundedCornerShape(6.dp)),
+            contentScale = ContentScale.Fit,
+        )
+        failed != null -> Text("$name: $failed", modifier, color = Palette.Error, fontSize = 12.sp)
+        else -> Box(
+            modifier.aspectRatio(4f / 3f).background(Palette.Surface, RoundedCornerShape(6.dp)),
+            contentAlignment = Alignment.Center,
+        ) { CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.size(24.dp)) }
+    }
+}
+
+/** Full-size view of a session image, with Save and Edit. */
+@Composable
+private fun ImageViewer(session: String, name: String, vm: AppController, onEdit: () -> Unit, onDismiss: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.fillMaxSize().background(Palette.Bg).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("> ", color = Palette.Dim, fontSize = 14.sp)
-            Text(m.content, color = Palette.Text, fontSize = 14.sp, lineHeight = 20.sp)
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                RemoteImage(session, name, vm, Modifier.fillMaxWidth())
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { vm.saveImage(session, name) }) { Text("Save") }
+                OutlinedButton(onClick = onEdit) { Text("Edit") }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
         }
     }
 }
@@ -330,10 +418,14 @@ private fun AssistantMessage(
     streaming: Boolean,
     results: Map<String?, ChatMessage>,
     live: Map<String, String>,
+    session: String,
+    vm: AppController,
+    onImage: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (m.thinking.isNotBlank()) Thinking(m.thinking, startExpanded = streaming && m.content.isEmpty())
-        if (m.content.isNotEmpty() || (!streaming && m.toolCalls.isEmpty())) {
+        m.images.forEach { name -> RemoteImage(session, name, vm, Modifier.fillMaxWidth().clickable { onImage(name) }) }
+        if (m.content.isNotEmpty() || (!streaming && m.toolCalls.isEmpty() && m.images.isEmpty())) {
             Row {
                 Text("● ", color = if (streaming) Palette.Dim else Palette.Accent, fontSize = 14.sp)
                 SelectionContainer(Modifier.weight(1f)) {
@@ -653,7 +745,10 @@ private fun PromptBar(
     onModel: () -> Unit,
     onMode: () -> Unit,
     onFolder: () -> Unit,
+    vm: AppController,
+    onAttach: () -> Unit,
 ) {
+    val imageSession = state.session?.engine == "image"
     Column(
         Modifier
             .background(Palette.Bg)
@@ -678,6 +773,25 @@ private fun PromptBar(
                 }
             }
         }
+        val attachment = state.attachment
+        val session = state.session
+        if (imageSession && attachment != null && session != null) {
+            Row(Modifier.padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                val preview = Modifier.height(64.dp).clip(RoundedCornerShape(6.dp))
+                val ref = attachment.ref
+                val jpeg = attachment.jpeg
+                if (ref != null) {
+                    RemoteImage(session.id, ref, vm, preview)
+                } else if (jpeg != null) {
+                    val bitmap = remember(jpeg) { Images.decode(jpeg, 256) }
+                    bitmap?.let { Image(it.asImageBitmap(), contentDescription = "attachment", modifier = preview) }
+                }
+                Text("  edit this image", color = Palette.Dim, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                IconButton(onClick = { vm.clearAttachment() }) {
+                    Icon(Icons.Default.Close, contentDescription = "Remove image", tint = Palette.Dim)
+                }
+            }
+        }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -689,7 +803,12 @@ private fun PromptBar(
             Box(Modifier.weight(1f).padding(vertical = 12.dp)) {
                 if (input.isEmpty()) {
                     Text(
-                        if (state.connected) "Message ${state.session?.model ?: ""}…" else "Not connected",
+                        when {
+                            !state.connected -> "Not connected"
+                            imageSession && state.attachment != null -> "How should it change?"
+                            imageSession -> "Describe an image…"
+                            else -> "Message ${state.session?.model ?: ""}…"
+                        },
                         color = Palette.Dim, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -706,6 +825,11 @@ private fun PromptBar(
                     Icon(Icons.Default.Close, contentDescription = "Interrupt", tint = Palette.Error)
                 }
             } else {
+                if (imageSession) {
+                    IconButton(onClick = onAttach, enabled = state.connected) {
+                        Icon(Icons.Default.Add, contentDescription = "Attach an image to edit", tint = Palette.Dim)
+                    }
+                }
                 IconButton(onClick = onSubmit, enabled = input.isNotBlank() && (state.connected || input.startsWith("/"))) {
                     Icon(
                         Icons.AutoMirrored.Filled.Send, contentDescription = "Send",
