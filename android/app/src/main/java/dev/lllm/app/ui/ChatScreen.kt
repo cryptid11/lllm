@@ -838,7 +838,6 @@ private fun PromptBar(
                 }
             }
         }
-        val session = state.session
         Row(
             Modifier.fillMaxWidth().padding(top = 2.dp, start = 4.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
