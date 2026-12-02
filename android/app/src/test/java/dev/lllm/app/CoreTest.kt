@@ -93,11 +93,14 @@ class CoreTest {
     fun engineTabFiltersSessions() {
         fun s(id: String, engine: String, archived: Boolean = false) =
             SessionSummary(id, id, 0.0, "p", "m", 0, "", false, archived, engine)
-        val all = listOf(s("oc", "opencode"), s("pi", "pi"), s("old", "builtin"), s("gone", "opencode", archived = true))
-        assertEquals(listOf("oc"), UiState(sessions = all, engineTab = "opencode").visibleSessions.map { it.id })
-        assertEquals(1, UiState(sessions = all, engineTab = "opencode").archivedCount)
-        assertEquals(listOf("pi", "old"), UiState(sessions = all, engineTab = "pi").visibleSessions.map { it.id })
-        assertEquals(0, UiState(sessions = all, engineTab = "pi").archivedCount)
+        val all = listOf(s("oc", "opencode"), s("pi", "pi"), s("old", "builtin"), s("img", "image"),
+                         s("gone", "opencode", archived = true))
+        fun tab(engine: String) = UiState(sessions = all, engines = listOf("opencode", "pi", "image"), engineTab = engine)
+        assertEquals(listOf("oc"), tab("opencode").visibleSessions.map { it.id })
+        assertEquals(1, tab("opencode").archivedCount)
+        assertEquals(listOf("pi", "old"), tab("pi").visibleSessions.map { it.id })
+        assertEquals(0, tab("pi").archivedCount)
+        assertEquals(listOf("img"), tab("image").visibleSessions.map { it.id })
     }
 
     @Test

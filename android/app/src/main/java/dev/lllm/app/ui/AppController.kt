@@ -78,7 +78,13 @@ data class UiState(
 ) {
     val connected get() = conn is Conn.Up
     val generating get() = generatingSince != null
-    private fun inTab(s: SessionSummary) = engineTab == null || (s.engine == "opencode") == (engineTab == "opencode")
+    /** Each session belongs to the tab of its engine; ones whose engine has no tab (older built-in
+     *  chats) go with the local agent's tab. */
+    private fun inTab(s: SessionSummary): Boolean {
+        if (engineTab == null) return true
+        val home = if (s.engine in engines) s.engine else engines.firstOrNull { it != "opencode" && it != "image" }
+        return home == engineTab
+    }
     val visibleSessions get() = sessions.filter { it.archived == showArchived && it.id !in pendingDelete && inTab(it) }
     val archivedCount get() = sessions.count { it.archived && it.id !in pendingDelete && inTab(it) }
 }
