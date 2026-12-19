@@ -13,8 +13,14 @@ using the same config and session store. Access follows gerconsole's model:
   without a restart.
 - Static files (/, /app.js, /style.css, /icon.svg) contain no data and load without a token.
 
-    lllm_web.py serve [--port 18772]
-    lllm_web.py tokens list | add LABEL | revoke LABEL | link LABEL
+Guest mode (--guest) is a separate instance for friends: its own tokens (default
+~/.config/lllm/web_guest_tokens), each token sees only the sessions it created, and only
+the engines in the relay config's "web_guest": {"engines": [...]} (default: plain chat
+without tools, and images). Agents (OpenCode, Pi) are never offered there: they run
+commands on this machine.
+
+    lllm_web.py [--guest] serve [--port 18772] [--bind ADDRESS]
+    lllm_web.py [--guest] tokens list | add LABEL | revoke LABEL | link LABEL
 """
 import argparse
 import hmac
@@ -33,7 +39,20 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
 TOKENS_DIR = Path(os.environ.get("LLLM_WEB_TOKENS", "~/.config/lllm/web_tokens")).expanduser()
-PUBLIC_URL = os.environ.get("LLLM_WEB_URL", "http://127.0.0.1:18772")
+PUBLIC_URL = os.environ.get("LLLM_WEB_URL", "https://lllm.varie.lol")
+GUEST = False
+# Engines a guest instance may offer; "builtin" means plain chat without tools.
+GUEST_ENGINES = {"builtin", "image", "video"}
+GUEST_UPDATES = {"title", "archived", "model", "options"}
+
+
+def configure(guest):
+    """Guest instances use their own tokens and public address."""
+    global TOKENS_DIR, PUBLIC_URL, GUEST
+    GUEST = guest
+    if guest:
+        TOKENS_DIR = Path(os.environ.get("LLLM_WEB_GUEST_TOKENS", "~/.config/lllm/web_guest_tokens")).expanduser()
+        PUBLIC_URL = os.environ.get("LLLM_WEB_GUEST_URL", "https://lllm.lol")
 LABEL_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 POLL_WAIT = 25.0
@@ -110,7 +129,8 @@ def cmd_tokens(args):
             return 1
         with os.fdopen(fd, "w") as f:
             f.write(secrets.token_hex(32) + "\n")
-        print(f"added {args.label}: {path}\nlink: {sys.argv[0]} tokens link {args.label}")
+        guest = "--guest " if GUEST else ""
+        print(f"added {args.label}: {path}\nlink: {sys.argv[0]} {guest}tokens link {args.label}")
         return 0
     if args.action == "revoke":
         try:
@@ -175,23 +195,87 @@ class Streams:
 
 
 class App:
-    def __init__(self, relay):
+    def __init__(self, relay, guest=False):
         self.relay = relay
         self.engine = relay.Engine(relay.load_config())
         # The relay's connection handler supplies the ops; this server never uses its stdin/stdout.
         self.ops = relay.Server(self.engine, None, None)
         self.ops.detached = True
         self.streams = Streams()
+        self.guest = guest
+        wanted = (self.engine.cfg.get("web_guest") or {}).get("engines", ["builtin", "image"])
+        self.guest_engines = [e for e in wanted if e in GUEST_ENGINES and (e == "builtin" or e in self.engine.engines)]
 
-    def rpc(self, req):
+    def rpc(self, req, label=None):
         op = req.get("op")
         if op not in RPC_OPS:
             raise self.relay.RelayError(f"unknown op: {op!r}")
+        if self.guest:
+            return self._guest_rpc(op, req, label)
         return getattr(self.ops, f"op_{op}")(None, req)
 
-    def chat(self, sid, text, images):
+    def own(self, sid, label):
+        """A guest's own session, or an error that does not reveal whether it exists."""
+        missing = self.relay.RelayError("no such session")
+        if not isinstance(sid, str) or self.relay.is_opencode_id(sid):
+            raise missing
+        try:
+            session = self.engine.store.load(sid)
+        except self.relay.RelayError:
+            raise missing from None
+        if session.get("owner") != label or session.get("engine") not in self.guest_engines:
+            raise missing
+        return session
+
+    def _guest_models(self, provider):
+        local = self.engine.provider().name
+        if provider not in ([local] + [e for e in self.guest_engines if e in ("image", "video")]):
+            raise self.relay.RelayError("not available")
+        return self.engine.list_models(provider)
+
+    def _guest_rpc(self, op, req, label):
+        E, RelayError = self.engine, self.relay.RelayError
+        if op == "info":
+            info = E.info()
+            info.pop("providers", None)
+            return {**info, "engine": "guest", "engines": self.guest_engines}
+        if op == "list_sessions":
+            return {"sessions": [s for s in E.store.list() if s.get("owner") == label
+                                 and s.get("engine") in self.guest_engines]}
+        if op == "new_session":
+            engine = req.get("engine") or (self.guest_engines or [None])[0]
+            if engine not in self.guest_engines:
+                raise RelayError("that kind of session is not available here")
+            if engine == "builtin":
+                session = E.new_session(title=req.get("title"), provider=E.provider().name, agent=False)
+            else:
+                session = E.new_session(title=req.get("title"), engine=engine)
+            with E.store.lock:
+                session = E.store.load(session["id"])
+                session.update(owner=label, agent=False, engine=engine)
+                E.store.save(session)
+            return {"session": session}
+        if op == "list_models":
+            return self._guest_models(req.get("provider"))
+        if op == "list_dirs":
+            raise RelayError("not available")
+        sid = req.get("session")
+        session = self.own(sid, label)
+        if op == "update_session":
+            changes = {k: v for k, v in req.items() if k not in ("id", "op", "session")}
+            refused = set(changes) - GUEST_UPDATES
+            if refused:
+                raise RelayError(f"cannot change {', '.join(sorted(refused))}")
+            if "model" in changes and changes["model"] not in self._guest_models(session.get("provider"))["models"]:
+                raise RelayError("that model is not available")
+            return {"session": E.update_session(sid, **changes)}
+        return getattr(self.ops, f"op_{op}")(None, req)
+
+    def chat(self, sid, text, images, label=None):
         if not isinstance(sid, str):
             raise self.relay.RelayError("session is required")
+        if self.guest:
+            self.own(sid, label)
         if not self.streams.start(sid):
             raise self.relay.RelayError("this session is already generating a reply")
         token = self.relay.CancelToken()
@@ -286,6 +370,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/api/events":
                 return self._send(200, app.streams.since(q.get("session", ""), int(q.get("since", 0)), POLL_WAIT))
+            if app.guest and u.path in ("/api/image", "/api/video"):
+                app.own(q.get("session"), self.label)
             if u.path == "/api/image":
                 data = app.engine.get_image(q.get("session"), q.get("image"))
                 raw = __import__("base64").b64decode(data["data"])
@@ -327,9 +413,9 @@ class Handler(BaseHTTPRequestHandler):
         app = self.server.app
         try:
             if u.path == "/api/rpc":
-                return self._send(200, {"data": app.rpc(req)})
+                return self._send(200, {"data": app.rpc(req, self.label)})
             if u.path == "/api/chat":
-                return self._send(202, app.chat(req.get("session"), req.get("text"), req.get("images")))
+                return self._send(202, app.chat(req.get("session"), req.get("text"), req.get("images"), self.label))
         except Exception as e:
             return self._fail(e)
         return self._send(404, {"error": "not found"})
@@ -341,16 +427,20 @@ class Server(ThreadingHTTPServer):
 
 
 def cmd_serve(args):
-    if not read_tokens():
-        print(f"no tokens yet: run `{sys.argv[0]} tokens add <label>` first", file=sys.stderr)
+    if not read_tokens():  # tokens are re-read every 2 s, so one added later works without a restart
+        guest = "--guest " if GUEST else ""
+        print(f"no tokens yet: every request gets 401 until `{sys.argv[0]} {guest}tokens add <label>`", file=sys.stderr)
+    app = App(load_relay(), guest=GUEST)
+    if GUEST and not app.guest_engines:
+        print("guest mode: no engines to offer (see web_guest.engines in the relay config)", file=sys.stderr)
         return 1
-    app = App(load_relay())
     servers = []
     for host in args.bind or ["127.0.0.1"]:
         server = Server((host, args.port), Handler)
         server.app = app
         servers.append(server)
-        print(f"lllm-web on http://{host}:{args.port} (tokens in {TOKENS_DIR})", flush=True)
+        mode = f"guest ({', '.join(app.guest_engines)})" if GUEST else "personal"
+        print(f"lllm-web {mode} on http://{host}:{args.port} (tokens in {TOKENS_DIR})", flush=True)
     for server in servers[1:]:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     servers[0].serve_forever()
@@ -358,6 +448,7 @@ def cmd_serve(args):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="the lllm app in a browser")
+    ap.add_argument("--guest", action="store_true", help="the friends' instance: own tokens, own sessions only")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("serve")
     p.add_argument("--port", type=int, default=int(os.environ.get("LLLM_WEB_PORT", 18772)))
@@ -367,6 +458,7 @@ def main(argv=None):
     p.add_argument("action", choices=["list", "add", "revoke", "link"])
     p.add_argument("label", nargs="?")
     args = ap.parse_args(argv)
+    configure(args.guest)
     return (cmd_serve if args.cmd == "serve" else cmd_tokens)(args) or 0
 
 

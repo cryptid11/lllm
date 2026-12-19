@@ -78,7 +78,7 @@
     return Math.floor(s / 86400) + "d ago";
   }
   const money = (x) => "$" + Number(x || 0).toFixed(Number(x || 0) < 0.1 ? 3 : 2);
-  const engineName = (e) => ({ opencode: "OpenCode", pi: "Pi", image: "Images", video: "Videos" })[e] || "Built-in";
+  const engineName = (e) => ({ opencode: "OpenCode", pi: "Pi", image: "Images", video: "Videos", builtin: "Chat" })[e] || "Built-in";
 
   function inline(text, into) {
     const re = /\*\*([^*]+)\*\*|`([^`]+)`/g;

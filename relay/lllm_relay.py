@@ -1013,6 +1013,7 @@ def summarize(session) -> dict:
         "archived": bool(session.get("archived")),
         "agent": bool(session.get("agent")),
         "engine": session.get("engine") or "builtin",
+        "owner": session.get("owner"),
     }
 
 

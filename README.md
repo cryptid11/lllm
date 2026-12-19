@@ -117,6 +117,19 @@ LLLM_WEB_URL=https://<public host> web/lllm_web.py tokens link rod   # the priva
 web/run.sh                            # (re)start the server in tmux session lllm-web
 ```
 
+**Friends (guest instance).** `--guest` runs a second, separate instance (port 18773, public at
+`lllm.lol`) with its own tokens in `~/.config/lllm/web_guest_tokens`. Each guest token sees only
+the sessions it created, and only the engines in `"web_guest": {"engines": ["builtin", "image"]}`:
+`builtin` is plain chat without tools; add `"video"` to share video generation. Agents (OpenCode,
+Pi) are never offered to guests, because they run commands on the server. Guests use your API
+keys and credits (OpenRouter for chat, Hugging Face for images).
+
+```bash
+web/lllm_web.py --guest tokens add alice     # a token for a friend (list, revoke alice, link alice)
+web/lllm_web.py --guest tokens link alice    # https://lllm.lol/#t=…
+web/services.sh                              # start both instances if not running; `status` to check
+```
+
 ### Images
 
 With `"image": {"enabled": true}` in `config.json` the app gets an **Images** tab: describe a
