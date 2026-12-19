@@ -109,6 +109,18 @@ Inference Providers with your token (`~/.cache/huggingface/token`, billed to you
 needs `pip3 install --user huggingface_hub` on the server. Models are configured as
 `"models": {"qwen-image": {"generate": "Qwen/Qwen-Image", "edit": "Qwen/Qwen-Image-Edit-2511"}}`.
 
+### Videos
+
+With `"video": {"enabled": true}` the app gets a **Videos** tab: describe a clip, optionally with a
+first frame (**+**), and it is made by ByteDance's Seedance models on [Replicate](https://replicate.com).
+Every clip costs money, so the app shows its price before sending, the default is the cheapest
+model (`1-pro-fast` at 480p, about $0.075 for 5 seconds), and the relay enforces
+`"daily_cap_usd"` (default $2). Tap the `480p · 5s · ~$0.07` line under the prompt to change
+resolution or length; tap the model name for another model. The relay downloads each MP4 as soon as
+it is ready (Replicate's links expire after about an hour); tap ▶ to play it, **Save** puts it in
+Movies/lllm. Put the Replicate token in `~/.config/lllm/replicate.token` (or `REPLICATE_API_TOKEN`)
+on the server only. The Replicate code is ported from `vm.py` in the videomaker project.
+
 ### Agent engine: Pi
 
 With `"engine": "pi"` in `config.json`, new sessions run on [Pi](https://pi.dev) instead of the

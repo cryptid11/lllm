@@ -28,6 +28,32 @@ data class Hello(
     }
 }
 
+/** What the next clip of a video session costs, and whether today's budget allows it. */
+data class VideoEstimate(
+    val model: String,
+    val resolution: String,
+    val duration: Int,
+    val costUsd: Double,
+    val spentTodayUsd: Double,
+    val dailyCapUsd: Double,
+    val allowed: Boolean,
+    /** Resolutions the model offers. */
+    val resolutions: List<String>,
+) {
+    companion object {
+        fun from(o: JSONObject) = VideoEstimate(
+            model = o.optString("model"),
+            resolution = o.optString("resolution"),
+            duration = o.optInt("duration"),
+            costUsd = o.optDouble("cost_usd"),
+            spentTodayUsd = o.optDouble("spent_today_usd"),
+            dailyCapUsd = o.optDouble("daily_cap_usd"),
+            allowed = o.optBoolean("allowed"),
+            resolutions = o.optJSONArray("resolutions")?.strings().orEmpty(),
+        )
+    }
+}
+
 /** A folder on the server and its subfolders. */
 data class FolderListing(val path: String, val parent: String?, val dirs: List<String>) {
     companion object {
@@ -200,6 +226,8 @@ data class ChatMessage(
     val approval: String? = null,
     /** Image sessions: pictures attached to (user) or produced by (assistant) this message. */
     val images: List<String> = emptyList(),
+    /** Video sessions: clips produced by this message, fetched with get_file. */
+    val videos: List<String> = emptyList(),
 ) {
     val isUser get() = role == "user"
     val isTool get() = role == "tool"
@@ -222,6 +250,7 @@ data class ChatMessage(
                 ok = if (o.has("ok")) o.optBoolean("ok") else null,
                 approval = o.str("approval"),
                 images = o.optJSONArray("images")?.strings().orEmpty(),
+                videos = o.optJSONArray("videos")?.strings().orEmpty(),
             )
         }
     }

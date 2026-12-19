@@ -31,7 +31,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -93,6 +95,21 @@ DEFAULT_CONFIG = {
         # "huggingface", or "test" for fake images in the test suite.
         "backend": "huggingface",
     },
+    # Video sessions: Seedance (ByteDance) on Replicate. Every clip costs money: see daily_cap_usd.
+    "video": {
+        "enabled": False,
+        "api": "https://api.replicate.com/v1",
+        # The token: REPLICATE_API_TOKEN in the relay's environment, or this file (never in the repo).
+        "token_file": "~/.config/lllm/replicate.token",
+        "default_model": "1-pro-fast",
+        "resolution": "480p",
+        "duration": 5,
+        # Estimated spend allowed per day (local time), across all video sessions.
+        "daily_cap_usd": 2.0,
+        "dir": "~/.local/share/lllm/videos",
+        "poll_interval": 5,
+        "timeout": 1800,
+    },
     "agent": {
         # New sessions get tools (shell, files) on this machine.
         "enabled": True,
@@ -141,6 +158,7 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         cfg["pi"] = {**DEFAULT_CONFIG["pi"], **(user.get("pi") or {})}
         cfg["opencode"] = {**DEFAULT_CONFIG["opencode"], **(user.get("opencode") or {})}
         cfg["image"] = {**DEFAULT_CONFIG["image"], **(user.get("image") or {})}
+        cfg["video"] = {**DEFAULT_CONFIG["video"], **(user.get("video") or {})}
     return cfg
 
 
@@ -853,6 +871,110 @@ def generate_image(cfg, model, prompt, source=None):
     out = io.BytesIO()
     image.save(out, "PNG")
     return out.getvalue()
+
+
+# --------------------------------------------------------------------------- video (Replicate)
+#
+# Ported from ~/testtemp/videomaker/vm.py (its Replicate provider), so the two projects stay
+# independent at runtime.
+
+RESOLUTIONS = ("480p", "720p", "1080p", "4k")
+# short name -> (Replicate model, $/s of output at 480p, 720p, 1080p, 4k) for text/image input,
+# from replicate.com, Dec 2026 (copied from vm.py). None: resolution not offered.
+VIDEO_MODELS = {
+    "1-pro-fast": ("bytedance/seedance-1-pro-fast", 0.015, 0.025, 0.06, None),
+    "1-lite": ("bytedance/seedance-1-lite", 0.018, 0.036, 0.072, None),
+    "2.0-mini": ("bytedance/seedance-2.0-mini", 0.04, 0.09, None, None),
+    "2.0-fast": ("bytedance/seedance-2.0-fast", 0.07, 0.15, None, None),
+    "2.0": ("bytedance/seedance-2.0", 0.08, 0.18, 0.45, 1.00),
+    "2.5": ("bytedance/seedance-2.5", 0.1028, 0.2312, None, 1.10),
+    "2.6-flash": ("bytedance/seedance-2.6-flash", None, 0.1015, 0.2041, None),
+    "2.6": ("bytedance/seedance-2.6", None, 0.2527, None, 1.22),
+}
+VIDEO_NAME_RE = re.compile(r"^vid-[0-9]{1,6}\.mp4$")
+FILE_CHUNK = 1_000_000
+
+
+class Replicate:
+    """The few Replicate API calls video sessions need."""
+
+    def __init__(self, cfg):
+        self.api = cfg.get("api", DEFAULT_CONFIG["video"]["api"]).rstrip("/")
+        self.cfg = cfg
+
+    def token(self):
+        token = os.environ.get("REPLICATE_API_TOKEN", "").strip()
+        if not token:
+            try:
+                token = Path(self.cfg["token_file"]).expanduser().read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+        if not token:
+            raise BackendError(f"no Replicate token: put it in {self.cfg['token_file']} on the relay host")
+        return token
+
+    def _call(self, method, url, body=None, raw=None, content_type=None, timeout=120):
+        headers = {"Authorization": f"Bearer {self.token()}", "User-Agent": "lllm-relay"}
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        if data is not None:
+            headers["Content-Type"] = content_type or "application/json"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data, headers, method=method), timeout=timeout) as r:
+                text = r.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")
+            try:
+                j = json.loads(detail)
+                detail = j.get("detail") or j.get("error") or detail
+                if j.get("invalid_fields"):
+                    detail += ": " + "; ".join(f"{f.get('field')}: {f.get('description')}" for f in j["invalid_fields"])
+            except (ValueError, AttributeError):
+                pass
+            hint = " (the Replicate token is missing or invalid)" if e.code in (401, 403) else ""
+            raise BackendError(f"Replicate HTTP {e.code}{hint}: {str(detail)[:400]}") from None
+        except (urllib.error.URLError, OSError) as e:
+            raise BackendError(f"cannot reach Replicate: {getattr(e, 'reason', e)}") from None
+        return json.loads(text) if text.strip() else {}
+
+    def upload(self, data, name, mime):
+        """Uploads a file (e.g. a first frame) and returns the URL to pass as model input."""
+        boundary = uuid.uuid4().hex
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"content\"; filename=\"{name}\"\r\n"
+                f"Content-Type: {mime}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        return self._call("POST", f"{self.api}/files", raw=body,
+                          content_type=f"multipart/form-data; boundary={boundary}")["urls"]["get"]
+
+    def create(self, model, inputs):
+        return self._call("POST", f"{self.api}/models/{model}/predictions", {"input": inputs})
+
+    def get(self, prediction_id):
+        return self._call("GET", f"{self.api}/predictions/{prediction_id}")
+
+    def cancel(self, prediction_id):
+        self._call("POST", f"{self.api}/predictions/{prediction_id}/cancel")
+
+    def download(self, url, dest, max_bytes=1_000_000_000):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "lllm-relay"}),
+                                        timeout=600) as r, open(dest, "wb") as f:
+                total = 0
+                while chunk := r.read(1 << 20):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise BackendError("the video is larger than 1 GB")
+                    f.write(chunk)
+        except (urllib.error.URLError, OSError) as e:
+            raise BackendError(f"cannot download the video: {getattr(e, 'reason', e)}") from None
+
+
+def video_rate(model, resolution):
+    spec = VIDEO_MODELS.get(model)
+    if not spec:
+        raise RelayError(f"unknown video model: {model!r} (one of {', '.join(VIDEO_MODELS)})")
+    if resolution not in RESOLUTIONS or spec[1 + RESOLUTIONS.index(resolution)] is None:
+        offered = [r for r, rate in zip(RESOLUTIONS, spec[1:]) if rate is not None]
+        raise RelayError(f"{model} does not offer {resolution} (it offers {', '.join(offered)})")
+    return spec[1 + RESOLUTIONS.index(resolution)]
 
 
 # --------------------------------------------------------------------------- sessions
@@ -1586,7 +1708,12 @@ class Engine:
     def engines(self):
         """Engines new sessions can use; the app offers a choice when there are several."""
         engines = ["opencode", self.local_engine] if self.uses_opencode else [self.cfg.get("engine") or "builtin"]
-        return engines + (["image"] if self.image_cfg.get("enabled") else [])
+        return (engines + (["image"] if self.image_cfg.get("enabled") else [])
+                + (["video"] if self.video_cfg.get("enabled") else []))
+
+    @property
+    def video_cfg(self):
+        return {**DEFAULT_CONFIG["video"], **(self.cfg.get("video") or {})}
 
     @property
     def image_cfg(self):
@@ -1647,6 +1774,8 @@ class Engine:
     def list_models(self, provider=None):
         if provider == "image":
             return {"provider": "image", "models": list(self.image_cfg.get("models") or {})}
+        if provider == "video":
+            return {"provider": "video", "models": list(VIDEO_MODELS)}
         if provider == "opencode" or (provider is None and self.uses_opencode):
             return self.opencode.list_models()
         p = self.provider(provider)
@@ -1666,6 +1795,8 @@ class Engine:
             raise RelayError(f"engine must be one of {', '.join(self.engines)}")
         if engine == "image":
             return self._new_image_session(title, model)
+        if engine == "video":
+            return self._new_video_session(title, model)
         if self.uses_opencode and provider in (None, "opencode") and engine in (None, "opencode"):
             return self.opencode.new_session(title, model)
         p = self.provider(provider)
@@ -1782,8 +1913,11 @@ class Engine:
         """
         if is_opencode_id(sid):
             return self.opencode.chat(sid, text, emit, token)
-        if self.store.load(sid).get("engine") == "image":
+        engine = self.store.load(sid).get("engine")
+        if engine == "image":
             return self._image_chat(sid, text, images or [], emit, token)
+        if engine == "video":
+            return self._video_chat(sid, text, images or [], emit, token)
         if not isinstance(text, str) or not text.strip():
             raise RelayError("empty message")
         with self.store.lock:
@@ -2138,6 +2272,187 @@ class Engine:
         emit({"type": "end", "status": status, "error": error, "index": index, "message": message})
         return message
 
+    # ------------------------------------------------------------------ video
+
+    def _video_dir(self, sid):
+        self.store._path(sid)  # validates the id
+        return Path(self.video_cfg["dir"]).expanduser() / sid
+
+    def _new_video_session(self, title, model):
+        cfg = self.video_cfg
+        model = model or cfg.get("default_model")
+        video_rate(model, cfg.get("resolution", "480p"))
+        now = time.time()
+        session = {
+            "id": time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6], "title": title or "",
+            "created": now, "updated": now, "provider": "video", "model": model, "system": None,
+            "options": {"resolution": cfg.get("resolution", "480p"), "duration": int(cfg.get("duration", 5))},
+            "agent": False, "engine": "video", "messages": [],
+        }
+        with self.store.lock:
+            self.store.save(session)
+        return session
+
+    def _spend_file(self):
+        return Path(self.video_cfg["dir"]).expanduser() / "spend.jsonl"
+
+    def _spend(self, entry):
+        path = self._spend_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.time(), **entry}) + "\n")
+
+    def spent_today(self):
+        """Estimated spend since local midnight: charges minus refunds of failed or canceled clips."""
+        start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+        total = 0.0
+        try:
+            with open(self._spend_file(), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if e.get("ts", 0) >= start:
+                        total += float(e.get("cost", 0)) - float(e.get("refund", 0))
+        except FileNotFoundError:
+            pass
+        return round(total, 4)
+
+    def video_estimate(self, sid):
+        """What the next clip of this session would cost, and whether the daily cap allows it."""
+        session = self.store.load(sid)
+        if session.get("engine") != "video":
+            raise RelayError("not a video session")
+        options = session.get("options") or {}
+        model, resolution = session.get("model"), options.get("resolution", self.video_cfg.get("resolution"))
+        duration = int(options.get("duration", self.video_cfg.get("duration", 5)))
+        if not 1 <= duration <= 30:
+            raise RelayError("duration must be 1 to 30 seconds")
+        rate = video_rate(model, resolution)
+        cost, spent, cap = round(rate * duration, 4), self.spent_today(), float(self.video_cfg.get("daily_cap_usd", 0))
+        offered = [r for r, x in zip(RESOLUTIONS, VIDEO_MODELS[model][1:]) if x is not None]
+        return {"model": model, "resolution": resolution, "duration": duration, "rate_usd": rate, "cost_usd": cost,
+                "spent_today_usd": spent, "daily_cap_usd": cap, "allowed": spent + cost <= cap + 1e-9,
+                "resolutions": offered}
+
+    def get_file(self, sid, name, offset=0):
+        """A chunk of a session's video, for clients that download it piece by piece."""
+        if not isinstance(name, str) or not VIDEO_NAME_RE.match(name):
+            raise RelayError(f"invalid video name: {name!r}")
+        path = self._video_dir(sid) / name
+        try:
+            size = path.stat().st_size
+            with open(path, "rb") as f:
+                f.seek(max(0, int(offset)))
+                data = f.read(FILE_CHUNK)
+        except (OSError, ValueError, TypeError):
+            raise RelayError(f"no such video: {name}") from None
+        return {"name": name, "size": size, "offset": int(offset), "data": base64.b64encode(data).decode()}
+
+    def _video_chat(self, sid, text, images, emit, token):
+        """Submit a Seedance clip, wait for it, and keep the MP4 (Replicate's link expires in about an hour)."""
+        cfg = self.video_cfg
+        if not isinstance(text, str) or not text.strip():
+            raise RelayError("describe the video you want")
+        if not isinstance(images, list) or len(images) > 1:
+            raise RelayError("attach at most one image (the first frame)")
+        estimate = self.video_estimate(sid)
+        if not estimate["allowed"]:
+            raise RelayError(f"daily video budget reached: ${estimate['spent_today_usd']:.2f} spent today, this clip "
+                             f"costs about ${estimate['cost_usd']:.2f}, cap ${estimate['daily_cap_usd']:.2f} "
+                             f"(video.daily_cap_usd in the relay config)")
+        replicate = Replicate(cfg)
+        replicate.token()  # fail before saving anything if there is none
+        with self.store.lock:
+            session = self.store.load(sid)
+            if is_generating(session):
+                raise RelayError("this session is already generating a video")
+            inputs = [self._image_input(sid, item) for item in images]
+            user = {"role": "user", "content": text, "ts": time.time()}
+            if inputs:
+                user["images"] = inputs
+            session["messages"] += [user, self._placeholder(estimate["model"])]
+            if not session.get("title"):
+                session["title"] = make_title(text)
+            session["generating"] = {"pid": os.getpid(), "since": time.time()}
+            session.pop("cancel_requested", None)
+            self.store.save(session)
+            index = len(session["messages"]) - 1
+        emit({"type": "start", "session": sid, "index": index, "model": estimate["model"], "provider": "video"})
+
+        stop = StopCheck(self.store, sid, token)
+        started = time.monotonic()
+        status, error, produced, prediction = "done", None, [], None
+
+        def record(**fields):
+            with self.store.lock:
+                s2 = self.store.load(sid)
+                s2["messages"][index].update(fields)
+                self.store.save(s2, durable=False)
+
+        try:
+            body = {"prompt": text, "resolution": estimate["resolution"], "duration": estimate["duration"]}
+            if inputs:
+                data = (self._image_dir(sid) / inputs[0]).read_bytes()
+                body["image"] = replicate.upload(data, inputs[0], IMAGE_MIME[inputs[0].rsplit(".", 1)[1]])
+            prediction = replicate.create(VIDEO_MODELS[estimate["model"]][0], body)["id"]
+            self._spend({"session": sid, "prediction": prediction, "model": estimate["model"],
+                         "resolution": estimate["resolution"], "duration": estimate["duration"],
+                         "cost": estimate["cost_usd"]})
+            record(prediction=prediction)
+            while True:
+                if stop():
+                    replicate.cancel(prediction)
+                    status = "cancelled"
+                    break
+                p = replicate.get(prediction)
+                state = p.get("status")
+                emit({"type": "progress", "status": state, "elapsed": round(time.monotonic() - started)})
+                if state == "succeeded":
+                    out = p.get("output")
+                    url = out[0] if isinstance(out, list) else out
+                    if not url:
+                        raise BackendError("Replicate finished without a video")
+                    folder = self._video_dir(sid)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    with self.store.lock:
+                        numbers = [int(f.name[4:-4]) for f in folder.iterdir() if VIDEO_NAME_RE.match(f.name)]
+                        name = f"vid-{max(numbers, default=0) + 1}.mp4"
+                        (folder / name).touch()
+                    replicate.download(url, folder / name)
+                    produced = [name]
+                    break
+                if state in ("failed", "canceled"):
+                    status, error = ("cancelled", None) if state == "canceled" else ("error", str(p.get("error") or "failed"))
+                    break
+                if time.monotonic() - started > float(cfg.get("timeout", 1800)):
+                    raise BackendError(f"still not finished on Replicate after {cfg.get('timeout')}s "
+                                       f"(prediction {prediction})")
+                end = time.monotonic() + float(cfg.get("poll_interval", 5))
+                while time.monotonic() < end and not stop():
+                    time.sleep(0.2)
+        except BackendError as e:
+            status, error = "error", str(e)
+        except Exception as e:
+            status, error = "error", f"{type(e).__name__}: {e}"
+        if prediction and status != "done":
+            self._spend({"session": sid, "prediction": prediction, "refund": estimate["cost_usd"]})
+        fields = {"stats": {"wall_sec": round(time.monotonic() - started, 2), "cost_usd": estimate["cost_usd"],
+                            "video_seconds": estimate["duration"]}}
+        if produced:
+            fields["videos"] = produced
+        with self.store.lock:
+            s2 = self.store.load(sid)
+            s2["messages"][index].pop("partial", None)
+            s2["messages"][index].update(fields)
+            if status != "done":
+                s2["messages"][index]["stats"].pop("cost_usd", None)
+            self.store.save(s2)
+        message = self._finish(sid, index, status, error)
+        emit({"type": "end", "status": status, "error": error, "index": index, "message": message})
+        return message
+
     # ------------------------------------------------------------------ Pi
 
     def _pi_command(self, session, provider, model):
@@ -2380,6 +2695,7 @@ class Engine:
         with self.store.lock:
             self.store.delete(sid)
         shutil.rmtree(self._image_dir(sid), ignore_errors=True)
+        shutil.rmtree(self._video_dir(sid), ignore_errors=True)
         pi_dir = Path(self.pi_cfg["session_dir"]).expanduser()
         if pi_dir.is_dir():
             for f in pi_dir.rglob(f"*{sid}*.jsonl"):
@@ -2576,6 +2892,12 @@ class Server:
     def op_approve(self, rid, req):
         self.engine.approve(req.get("session"), req.get("call_id"), req.get("decision"), req.get("note"))
         return {"ok": True}
+
+    def op_estimate_video(self, rid, req):
+        return self.engine.video_estimate(req.get("session"))
+
+    def op_get_file(self, rid, req):
+        return self.engine.get_file(req.get("session"), req.get("name"), req.get("offset") or 0)
 
     def op_get_image(self, rid, req):
         return self.engine.get_image(req.get("session"), req.get("image"))

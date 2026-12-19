@@ -54,6 +54,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import android.widget.VideoView
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -67,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.lllm.app.data.Images
@@ -87,6 +90,7 @@ import dev.lllm.app.relay.strings
 import dev.lllm.app.relay.ToolCall
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -97,6 +101,8 @@ fun ChatScreen(state: UiState, vm: AppController) {
     var input by rememberSaveable { mutableStateOf("") }
     var pickingFolder by remember { mutableStateOf(false) }
     var viewing by remember { mutableStateOf<String?>(null) }
+    var playing by remember { mutableStateOf<String?>(null) }
+    var videoSettings by remember { mutableStateOf(false) }
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let(vm::attachPhoto)
     }
@@ -170,6 +176,7 @@ fun ChatScreen(state: UiState, vm: AppController) {
                 onFolder = { pickingFolder = true },
                 vm = vm,
                 onAttach = { pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                onVideoSettings = { videoSettings = true },
             )
         },
     ) { pad ->
@@ -194,10 +201,12 @@ fun ChatScreen(state: UiState, vm: AppController) {
                 when {
                     m.isUser -> UserMessage(m, session.id, vm) { viewing = it }
                     m.isTool -> {}
-                    else -> AssistantMessage(m, streaming, results, state.liveOutput, session.id, vm) { viewing = it }
+                    else -> AssistantMessage(m, streaming, results, state.liveOutput, session.id, vm, { viewing = it }) {
+                        playing = it
+                    }
                 }
             }
-            if (state.generating) item(key = "spinner") { Working(state.generatingSince ?: 0L) }
+            if (state.generating) item(key = "spinner") { Working(state.generatingSince ?: 0L, state.videoStatus) }
             item(key = "end") { Spacer(Modifier.size(4.dp)) }
         }
     }
@@ -234,6 +243,70 @@ fun ChatScreen(state: UiState, vm: AppController) {
             session.id, shown, vm,
             onEdit = { vm.attachImage(shown); viewing = null },
             onDismiss = { viewing = null },
+        )
+    }
+
+    val clip = playing
+    if (clip != null && session != null) {
+        VideoPlayer(session.id, clip, vm, onDismiss = { playing = null })
+    }
+
+    val estimate = state.videoEstimate
+    if (state.videoPrompt != null && estimate != null) {
+        val money = { usd: Double -> "$" + "%.2f".format(usd) }
+        AlertDialog(
+            onDismissRequest = { vm.dismissVideoPrompt() },
+            title = { Text(if (estimate.allowed) "Generate this video?" else "Daily video budget reached") },
+            text = {
+                Text(
+                    "About ${money(estimate.costUsd)}: ${estimate.duration} s at ${estimate.resolution} with " +
+                        "${estimate.model}.\nToday: ${money(estimate.spentTodayUsd)} of ${money(estimate.dailyCapUsd)}." +
+                        if (estimate.allowed) "" else "\n\nRaise video.daily_cap_usd in the relay config, or pick a " +
+                            "cheaper model, resolution or length.",
+                    fontSize = 14.sp,
+                )
+            },
+            confirmButton = {
+                if (estimate.allowed) {
+                    TextButton(onClick = { if (vm.confirmVideo()) input = "" }) { Text("Generate · ${money(estimate.costUsd)}") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { vm.dismissVideoPrompt() }) { Text("Cancel") } },
+        )
+    }
+
+    if (videoSettings && estimate != null) {
+        var resolution by remember { mutableStateOf(estimate.resolution) }
+        var duration by remember { mutableStateOf(estimate.duration) }
+        AlertDialog(
+            onDismissRequest = { videoSettings = false },
+            title = { Text("Video settings") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Resolution", color = Palette.Dim, fontSize = 12.sp)
+                    estimate.resolutions.forEach { r ->
+                        Text(
+                            (if (r == resolution) "● " else "○ ") + r,
+                            Modifier.fillMaxWidth().clickable { resolution = r }.padding(vertical = 7.dp),
+                            color = if (r == resolution) Palette.Accent else Palette.Text,
+                        )
+                    }
+                    Text("Length", color = Palette.Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                    listOf(5, 10).forEach { d ->
+                        Text(
+                            (if (d == duration) "● " else "○ ") + "$d seconds",
+                            Modifier.fillMaxWidth().clickable { duration = d }.padding(vertical = 7.dp),
+                            color = if (d == duration) Palette.Accent else Palette.Text,
+                        )
+                    }
+                    Text("Change the model by tapping its name.", color = Palette.Dim, fontSize = 12.sp,
+                         modifier = Modifier.padding(top = 8.dp))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { vm.setVideoOptions(resolution, duration); videoSettings = false }) { Text("Apply") }
+            },
+            dismissButton = { TextButton(onClick = { videoSettings = false }) { Text("Cancel") } },
         )
     }
 
@@ -326,6 +399,9 @@ private fun Welcome(state: UiState) {
         Text("  ${state.profile?.label}", color = Palette.Dim, fontSize = 12.sp)
         if (session.engine == "image") {
             Text("  images · describe a picture, or attach one (+) to edit it", color = Palette.Dim, fontSize = 12.sp)
+        } else if (session.engine == "video") {
+            Text("  videos · describe a clip, optionally with a first frame (+); each clip costs money",
+                 color = Palette.Dim, fontSize = 12.sp)
         } else if (session.agent) {
             val engine = when (session.engine) {
                 "opencode" -> "opencode"
@@ -392,6 +468,68 @@ private fun RemoteImage(session: String, name: String, vm: AppController, modifi
     }
 }
 
+/** Downloads a clip from the relay (once) and plays it, with Save. */
+@Composable
+private fun VideoPlayer(session: String, name: String, vm: AppController, onDismiss: () -> Unit) {
+    var file by remember { mutableStateOf<File?>(null) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var player by remember { mutableStateOf<VideoView?>(null) }
+    var paused by remember { mutableStateOf(false) }
+    LaunchedEffect(session, name) {
+        try {
+            file = vm.videoFile(session, name) { progress = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "Cannot download the video"
+        }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Column(
+            Modifier.fillMaxSize().background(Palette.Bg).systemBarsPadding().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val ready = file
+                when {
+                    ready != null -> AndroidView(
+                        factory = { context ->
+                            VideoView(context).apply {
+                                setVideoPath(ready.absolutePath)
+                                setOnPreparedListener { mp -> mp.isLooping = true; start() }
+                                player = this
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    error != null -> Text(error.orEmpty(), color = Palette.Error, fontSize = 13.sp)
+                    else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(progress = { progress }, color = Palette.Accent)
+                        Text("Downloading ${(progress * 100).toInt()}%", color = Palette.Dim, fontSize = 13.sp,
+                             modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { vm.saveVideo(session, name) }, enabled = file != null) { Text("Save") }
+                OutlinedButton(
+                    onClick = {
+                        player?.let { if (it.isPlaying) it.pause() else it.start() }
+                        paused = !paused
+                    },
+                    enabled = player != null,
+                ) { Text(if (paused) "Play" else "Pause") }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        }
+    }
+}
+
 /** Full-size view of a session image, with Save and Edit. */
 @Composable
 private fun ImageViewer(session: String, name: String, vm: AppController, onEdit: () -> Unit, onDismiss: () -> Unit) {
@@ -425,11 +563,27 @@ private fun AssistantMessage(
     session: String,
     vm: AppController,
     onImage: (String) -> Unit,
+    onVideo: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (m.thinking.isNotBlank()) Thinking(m.thinking, startExpanded = streaming && m.content.isEmpty())
         m.images.forEach { name -> RemoteImage(session, name, vm, Modifier.fillMaxWidth().clickable { onImage(name) }) }
-        if (m.content.isNotEmpty() || (!streaming && m.toolCalls.isEmpty() && m.images.isEmpty())) {
+        m.videos.forEach { name ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(Palette.Surface, RoundedCornerShape(6.dp))
+                    .clickable { onVideo(name) }
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("▶", color = Palette.Accent, fontSize = 22.sp)
+                Text("  Play video", color = Palette.Text, fontSize = 15.sp)
+                Text("  $name", color = Palette.Dim, fontSize = 12.sp)
+            }
+        }
+        val media = m.images.isNotEmpty() || m.videos.isNotEmpty()
+        if (m.content.isNotEmpty() || (!streaming && m.toolCalls.isEmpty() && !media)) {
             Row {
                 Text("● ", color = if (streaming) Palette.Dim else Palette.Accent, fontSize = 14.sp)
                 SelectionContainer(Modifier.weight(1f)) {
@@ -721,7 +875,7 @@ private fun Tail(text: String, color: androidx.compose.ui.graphics.Color) {
 private val spinnerFrames = listOf("·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢")
 
 @Composable
-private fun Working(since: Long) {
+private fun Working(since: Long, status: String? = null) {
     var frame by remember { mutableIntStateOf(0) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -735,7 +889,7 @@ private fun Working(since: Long) {
     Row {
         Text("${spinnerFrames[frame]} ", color = Palette.Accent, fontSize = 14.sp)
         Text("Generating… ", color = Palette.Accent, fontSize = 14.sp)
-        Text("(${secs}s · ■ to interrupt)", color = Palette.Dim, fontSize = 13.sp)
+        Text("(${status?.let { "$it · " }.orEmpty()}${secs}s · ■ to interrupt)", color = Palette.Dim, fontSize = 13.sp)
     }
 }
 
@@ -751,8 +905,11 @@ private fun PromptBar(
     onFolder: () -> Unit,
     vm: AppController,
     onAttach: () -> Unit,
+    onVideoSettings: () -> Unit,
 ) {
     val imageSession = state.session?.engine == "image"
+    val videoSession = state.session?.engine == "video"
+    val mediaSession = imageSession || videoSession
     Column(
         Modifier
             .background(Palette.Bg)
@@ -779,7 +936,7 @@ private fun PromptBar(
         }
         val attachment = state.attachment
         val session = state.session
-        if (imageSession && attachment != null && session != null) {
+        if (mediaSession && attachment != null && session != null) {
             Row(Modifier.padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 val preview = Modifier.height(64.dp).clip(RoundedCornerShape(6.dp))
                 val ref = attachment.ref
@@ -790,7 +947,8 @@ private fun PromptBar(
                     val bitmap = remember(jpeg) { Images.decode(jpeg, 256) }
                     bitmap?.let { Image(it.asImageBitmap(), contentDescription = "attachment", modifier = preview) }
                 }
-                Text("  edit this image", color = Palette.Dim, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Text(if (videoSession) "  first frame" else "  edit this image", color = Palette.Dim, fontSize = 12.sp,
+                     modifier = Modifier.weight(1f))
                 IconButton(onClick = { vm.clearAttachment() }) {
                     Icon(Icons.Default.Close, contentDescription = "Remove image", tint = Palette.Dim)
                 }
@@ -811,6 +969,8 @@ private fun PromptBar(
                             !state.connected -> "Not connected"
                             imageSession && state.attachment != null -> "How should it change?"
                             imageSession -> "Describe an image…"
+                            videoSession && state.attachment != null -> "What happens next?"
+                            videoSession -> "Describe a video…"
                             else -> "Message ${state.session?.model ?: ""}…"
                         },
                         color = Palette.Dim, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -829,7 +989,7 @@ private fun PromptBar(
                     Icon(Icons.Default.Close, contentDescription = "Interrupt", tint = Palette.Error)
                 }
             } else {
-                if (imageSession) {
+                if (mediaSession) {
                     IconButton(onClick = onAttach, enabled = state.connected) {
                         Icon(Icons.Default.Add, contentDescription = "Attach an image to edit", tint = Palette.Dim)
                     }
@@ -856,6 +1016,15 @@ private fun PromptBar(
                     color = Palette.Dim, fontSize = 11.sp, lineHeight = 14.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
+                val estimate = state.videoEstimate
+                if (videoSession && estimate != null) {
+                    Text(
+                        " · ${estimate.resolution} · ${estimate.duration}s · ~$" + "%.2f".format(estimate.costUsd),
+                        Modifier.clickable(enabled = state.connected && !state.generating) { onVideoSettings() }
+                            .padding(vertical = 5.dp),
+                        color = Palette.Accent, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1,
+                    )
+                }
                 if (session?.agent == true) {
                     // Tap to cycle ask → auto-read → auto, like shift+tab in Claude Code.
                     Text(

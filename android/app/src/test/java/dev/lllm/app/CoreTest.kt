@@ -83,6 +83,18 @@ class CoreTest {
     }
 
     @Test
+    fun parsesVideoEstimateAndMessages() {
+        val e = dev.lllm.app.relay.VideoEstimate.from(JSONObject(
+            """{"model": "1-pro-fast", "resolution": "480p", "duration": 5, "rate_usd": 0.015, "cost_usd": 0.075,
+               "spent_today_usd": 0.6, "daily_cap_usd": 1.0, "allowed": true, "resolutions": ["480p", "720p"]}"""))
+        assertEquals(0.075, e.costUsd, 1e-9)
+        assertEquals(listOf("480p", "720p"), e.resolutions)
+        assertTrue(e.allowed)
+        val m = ChatMessage.from(JSONObject("""{"role": "assistant", "content": "", "videos": ["vid-1.mp4"]}"""))
+        assertEquals(listOf("vid-1.mp4"), m.videos)
+    }
+
+    @Test
     fun parsesImageMessages() {
         val m = ChatMessage.from(JSONObject("""{"role": "assistant", "content": "", "images": ["img-2.png"]}"""))
         assertEquals(listOf("img-2.png"), m.images)
@@ -94,13 +106,15 @@ class CoreTest {
         fun s(id: String, engine: String, archived: Boolean = false) =
             SessionSummary(id, id, 0.0, "p", "m", 0, "", false, archived, engine)
         val all = listOf(s("oc", "opencode"), s("pi", "pi"), s("old", "builtin"), s("img", "image"),
-                         s("gone", "opencode", archived = true))
-        fun tab(engine: String) = UiState(sessions = all, engines = listOf("opencode", "pi", "image"), engineTab = engine)
+                         s("vid", "video"), s("gone", "opencode", archived = true))
+        fun tab(engine: String) =
+            UiState(sessions = all, engines = listOf("opencode", "pi", "image", "video"), engineTab = engine)
         assertEquals(listOf("oc"), tab("opencode").visibleSessions.map { it.id })
         assertEquals(1, tab("opencode").archivedCount)
         assertEquals(listOf("pi", "old"), tab("pi").visibleSessions.map { it.id })
         assertEquals(0, tab("pi").archivedCount)
         assertEquals(listOf("img"), tab("image").visibleSessions.map { it.id })
+        assertEquals(listOf("vid"), tab("video").visibleSessions.map { it.id })
     }
 
     @Test

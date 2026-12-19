@@ -46,6 +46,19 @@ object Images {
         return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }.toByteArray()
     }
 
+    /** Saves a video file to Movies/lllm. Returns false on Android 9 and older, like [saveToGallery]. */
+    fun saveVideoToGallery(resolver: ContentResolver, file: java.io.File, name: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/lllm")
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: error("cannot create the file")
+        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } } ?: error("cannot write the file")
+        return true
+    }
+
     /** Saves to Pictures/lllm. Returns false on Android 9 and older, which need a storage permission. */
     fun saveToGallery(resolver: ContentResolver, bytes: ByteArray, name: String, mime: String): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false

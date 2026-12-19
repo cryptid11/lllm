@@ -20,6 +20,8 @@ import dev.lllm.app.relay.RelayException
 import dev.lllm.app.relay.SessionDetail
 import dev.lllm.app.relay.SessionSummary
 import dev.lllm.app.relay.ToolCall
+import dev.lllm.app.relay.VideoEstimate
+import java.io.File
 import dev.lllm.app.relay.argumentsText
 import dev.lllm.app.relay.str
 import dev.lllm.app.relay.strings
@@ -73,8 +75,14 @@ data class UiState(
     val engines: List<String> = emptyList(),
     /** The engine chosen at the top of the session list; null when there is no choice. */
     val engineTab: String? = null,
-    /** Image sessions: the picture the next message edits. */
+    /** Image sessions: the picture the next message edits (video sessions: the first frame). */
     val attachment: ImageInput? = null,
+    /** Video sessions: cost of the next clip and today's budget. */
+    val videoEstimate: VideoEstimate? = null,
+    /** Video sessions: a prompt waiting for the user to accept its cost. */
+    val videoPrompt: String? = null,
+    /** Video sessions: the provider's status of the clip being made (starting, processing). */
+    val videoStatus: String? = null,
 ) {
     val connected get() = conn is Conn.Up
     val generating get() = generatingSince != null
@@ -82,7 +90,7 @@ data class UiState(
      *  chats) go with the local agent's tab. */
     private fun inTab(s: SessionSummary): Boolean {
         if (engineTab == null) return true
-        val home = if (s.engine in engines) s.engine else engines.firstOrNull { it != "opencode" && it != "image" }
+        val home = if (s.engine in engines) s.engine else engines.firstOrNull { it !in setOf("opencode", "image", "video") }
         return home == engineTab
     }
     val visibleSessions get() = sessions.filter { it.archived == showArchived && it.id !in pendingDelete && inTab(it) }
@@ -296,6 +304,7 @@ class AppController(private val app: Application) {
             it.copy(screen = Screen.Chat, session = detail, messages = emptyList(), generatingSince = null,
                     attachment = null)
         }
+        if (detail.engine == "video") refreshVideoEstimate()
     }
 
     // ------------------------------------------------------------------ images
@@ -345,6 +354,74 @@ class AppController(private val app: Application) {
     fun attachImage(name: String) = _state.update { it.copy(attachment = ImageInput(ref = name)) }
 
     fun clearAttachment() = _state.update { it.copy(attachment = null) }
+
+    // ------------------------------------------------------------------ video
+
+    fun refreshVideoEstimate() = withClient { c ->
+        val id = s.session?.takeIf { it.engine == "video" }?.id ?: return@withClient
+        val estimate = VideoEstimate.from(c.call("estimate_video", mapOf("session" to id)))
+        _state.update { it.copy(videoEstimate = estimate) }
+    }
+
+    fun setVideoOptions(resolution: String, duration: Int) = withClient { c ->
+        val id = s.session?.id ?: return@withClient
+        val options = mapOf("resolution" to resolution, "duration" to duration)
+        val detail = SessionDetail.from(c.call("update_session", mapOf("session" to id, "options" to options)))
+        val estimate = VideoEstimate.from(c.call("estimate_video", mapOf("session" to id)))
+        _state.update { it.copy(session = detail, videoEstimate = estimate) }
+    }
+
+    /** Every clip costs money: show its price first ([videoPrompt]), send only after [confirmVideo]. */
+    private fun requestVideo(sessionId: String, text: String) = withClient { c ->
+        val estimate = VideoEstimate.from(c.call("estimate_video", mapOf("session" to sessionId)))
+        _state.update { it.copy(videoEstimate = estimate, videoPrompt = text) }
+    }
+
+    fun confirmVideo(): Boolean {
+        val text = s.videoPrompt ?: return false
+        val session = s.session ?: return false
+        val images = listOfNotNull(s.attachment)
+        _state.update { it.copy(videoPrompt = null, attachment = null) }
+        send(session.id, text, images)
+        return true
+    }
+
+    fun dismissVideoPrompt() = _state.update { it.copy(videoPrompt = null) }
+
+    /** Downloads a clip from the relay in chunks (once; then it is cached on the phone). */
+    suspend fun videoFile(session: String, name: String, onProgress: (Float) -> Unit): File {
+        val dir = File(app.cacheDir, "videos").apply { mkdirs() }
+        val file = File(dir, "$session-$name")
+        if (file.exists()) return file
+        val c = client ?: throw RelayException("Not connected")
+        val part = File(dir, "$session-$name.part")
+        withContext(Dispatchers.IO) {
+            part.outputStream().use { out ->
+                var offset = 0L
+                var size = -1L
+                while (size < 0 || offset < size) {
+                    val chunk = c.call("get_file", mapOf("session" to session, "name" to name, "offset" to offset),
+                                       timeoutMs = 120_000)
+                    size = chunk.getLong("size")
+                    val bytes = Base64.decode(chunk.getString("data"), Base64.DEFAULT)
+                    if (bytes.isEmpty()) break
+                    out.write(bytes)
+                    offset += bytes.size
+                    onProgress(if (size > 0) offset.toFloat() / size else 1f)
+                }
+            }
+        }
+        if (!part.renameTo(file)) throw RelayException("Cannot store the video")
+        return file
+    }
+
+    fun saveVideo(session: String, name: String) = withClient { _ ->
+        val file = videoFile(session, name) {}
+        val saved = withContext(Dispatchers.IO) {
+            Images.saveVideoToGallery(app.contentResolver, file, "lllm-$session-$name")
+        }
+        notice(if (saved) "Saved to Movies/lllm" else "Saving needs Android 10 or newer")
+    }
 
     fun showArchived(show: Boolean) = _state.update { it.copy(showArchived = show) }
 
@@ -407,6 +484,7 @@ class AppController(private val app: Application) {
                 liveOutput = emptyMap(),
             )
         }
+        if (detail.engine == "video") refreshVideoEstimate()
         if (detail.generating) pollWhileGenerating(id)
     }
 
@@ -449,6 +527,7 @@ class AppController(private val app: Application) {
         val detail = SessionDetail.from(c.call("update_session", mapOf("session" to id, "model" to model)))
         _state.update { it.copy(session = detail) }
         notice("Model set to $model")
+        if (detail.engine == "video") refreshVideoEstimate()
     }
 
     // ------------------------------------------------------------------ chat
@@ -460,6 +539,10 @@ class AppController(private val app: Application) {
         if (t.startsWith("/")) return command(t)
         val session = s.session ?: return false
         if (s.generating || !s.connected) return false
+        if (session.engine == "video") {
+            requestVideo(session.id, t)
+            return false // the prompt stays until the cost is accepted
+        }
         val images = listOfNotNull(s.attachment)
         _state.update { it.copy(attachment = null) }
         send(session.id, t, images)
@@ -574,6 +657,7 @@ class AppController(private val app: Application) {
                     "form_resolved" -> _state.update { st ->
                         st.copy(pendingForm = st.pendingForm?.takeIf { it.id != ev.optString("form_id") })
                     }
+                    "progress" -> _state.update { it.copy(videoStatus = ev.optString("status")) }
                     "turn" -> _state.update { it.copy(messages = it.messages + ChatMessage("assistant", "", partial = true)) }
                     "end" -> {
                         val final = ev.optJSONObject("message")?.let(ChatMessage::from)
@@ -594,7 +678,8 @@ class AppController(private val app: Application) {
         } finally {
             chatId = null
             _state.update {
-                it.copy(generatingSince = null, pendingApproval = null, pendingForm = null, liveOutput = emptyMap())
+                it.copy(generatingSince = null, pendingApproval = null, pendingForm = null, liveOutput = emptyMap(),
+                        videoStatus = null)
             }
         }
         refreshSessions()
@@ -603,6 +688,7 @@ class AppController(private val app: Application) {
         if (s.session?.id == sessionId && chatId == null) {
             _state.update { it.copy(session = detail, messages = detail.messages) }
         }
+        if (detail.engine == "video") refreshVideoEstimate()
     }
 
     /** Applies [f] to the reply being written: the last assistant message. */

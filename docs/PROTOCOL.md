@@ -27,6 +27,8 @@ message that belongs to that request. Requests may be pipelined; replies can arr
 | `chat`           | `session`, `text`, `images?` (image sessions: `[{data: base64}]` or `[{ref: name}]`, at most one) | streamed events (below) |
 | `cancel`         | `target` (a `chat` request id on this connection) or `session` (works from any connection) | `{cancelled: bool}` |
 | `approve`        | `session`, `call_id`, `decision` (`allow`, `allow_session`, `deny`), `note?` | `{ok}`        |
+| `estimate_video` | `session` (a video session)                               | `{model, resolution, duration, rate_usd, cost_usd, spent_today_usd, daily_cap_usd, allowed, resolutions}` |
+| `get_file`       | `session`, `name` (from a message's `videos`), `offset?`  | `{name, size, offset, data: base64}` (at most 1 MB per call) |
 | `get_image`      | `session`, `image` (a name from a message's `images`)     | `{image, mime, data: base64}`    |
 | `list_dirs`      | `path?` (default: home)                                   | `{path, parent, dirs: [str]}`    |
 | `form_reply`     | `session`, `form_id`, `answer` (object of field key → value); OpenCode only | `{ok}`         |
@@ -119,6 +121,17 @@ generates a picture from `text`, or edits the attached image with it. Results ar
 messages with `images: ["img-N.png"]` and empty `content`; user messages list their attachments the
 same way. Fetch the files with `get_image`. `list_models` with `provider: "image"` lists the
 configured models (each pairs a generate model with an edit model on Hugging Face).
+
+## Video sessions
+
+`engine: "video"` (when the relay config enables `video`): each `chat` asks Replicate's Seedance
+models for a clip of `text`, optionally starting from an attached image (`images`, as in image
+sessions). The model is the session's `model` (see `list_models` with `provider: "video"`);
+`options` holds `resolution` and `duration`. Clients call `estimate_video` and show the cost before
+sending; the relay refuses (`error`) when the clip would pass `video.daily_cap_usd` for the day.
+While Replicate works the stream sends `progress` events (`{status, elapsed}`). The finished MP4 is
+downloaded to the relay at once (Replicate's link expires) and listed in the reply's `videos`;
+clients fetch it in chunks with `get_file`. Failed or canceled clips are refunded in the day's tally.
 
 ## OpenCode sessions
 
