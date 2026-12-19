@@ -100,6 +100,23 @@ is opened: the phone still only uses SSH. `lllm-relay doctor` checks the connect
 - Older Pi and built-in sessions keep their engine and appear on the `local_engine` side.
 - The chat header shows the working folder; **edit folder** under the prompt changes it.
 
+### Web version
+
+`web/lllm_web.py` is the same app in a browser: the session list with its tabs, chats with
+streaming, tool calls, approvals and questions, images and videos (with the cost check), model,
+mode and folder. It runs on the server next to the relay, uses the same config and sessions,
+and listens on `127.0.0.1:18772` only; publish it through a tunnel or reverse proxy.
+
+Access works like gerconsole: one token per person in `~/.config/lllm/web_tokens/<label>`,
+sent from the URL fragment (`https://<host>/#t=<token>`, never sent to the server by the browser)
+as a Bearer header. Add `&s=<session id>` to open a chat directly.
+
+```bash
+web/lllm_web.py tokens add rod        # new token (also: list, revoke rod, link rod)
+LLLM_WEB_URL=https://<public host> web/lllm_web.py tokens link rod   # the private link
+web/run.sh                            # (re)start the server in tmux session lllm-web
+```
+
 ### Images
 
 With `"image": {"enabled": true}` in `config.json` the app gets an **Images** tab: describe a

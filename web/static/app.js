@@ -1,0 +1,849 @@
+"use strict";
+// lllm in a browser: the same sessions as the Android app, through lllm_web.py.
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+
+  // ---------------------------------------------------------------- token
+  // In the URL fragment (#t=...), which browsers never send; we send it on every API call.
+  // #s=<session id> opens that session (a bookmarkable chat).
+  const START = (/(?:^|[#&])s=([A-Za-z0-9_-]{1,64})(?:&|$)/.exec(location.hash) || [])[1] || null;
+  function readToken() {
+    const m = /(?:^|[#&])t=([0-9a-fA-F]{64})(?:&|$)/.exec(location.hash);
+    if (m) {
+      try { sessionStorage.setItem("lllm_t", m[1]); } catch (_) {}
+      history.replaceState(null, "", location.pathname);
+      return m[1];
+    }
+    try { return sessionStorage.getItem("lllm_t") || ""; } catch (_) { return ""; }
+  }
+  const TOKEN = readToken();
+  const AUTH = { Authorization: "Bearer " + TOKEN };
+
+  async function post(path, body) {
+    const r = await fetch(path, { method: "POST", headers: { ...AUTH, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) throw new Error("This link is not valid (or was revoked).");
+    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    return j;
+  }
+  const rpc = async (op, fields = {}) => (await post("/api/rpc", { op, ...fields })).data;
+  const blobs = new Map();
+  async function blobUrl(path) {
+    if (blobs.has(path)) return blobs.get(path);
+    const r = await fetch(path, { headers: AUTH });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status);
+    const url = URL.createObjectURL(await r.blob());
+    blobs.set(path, url);
+    return url;
+  }
+  const imagePath = (sid, name) => `/api/image?session=${encodeURIComponent(sid)}&image=${encodeURIComponent(name)}`;
+  const videoPath = (sid, name) => `/api/video?session=${encodeURIComponent(sid)}&name=${encodeURIComponent(name)}`;
+
+  // ---------------------------------------------------------------- state
+  const S = {
+    info: null, tab: null, showArchived: false, sessions: [], session: null, messages: [],
+    generatingSince: null, ours: false, seq: 0, pendingApproval: null, pendingForm: null,
+    live: {}, attachment: null, estimate: null, videoStatus: null, pollTimer: null,
+  };
+  try { S.tab = localStorage.getItem("lllm_tab"); } catch (_) {}
+
+  let noticeTimer = 0;
+  function notice(msg) {
+    const n = $("notice");
+    n.textContent = msg;
+    n.hidden = false;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { n.hidden = true; }, 5000);
+  }
+  $("notice").onclick = () => { $("notice").hidden = true; };
+  const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { notice(e.message); } };
+
+  function setState(text, cls) {
+    $("state").textContent = text;
+    $("dot").className = "dot " + (cls || "");
+  }
+
+  // ---------------------------------------------------------------- formatting
+  function ago(sec) {
+    const s = Math.max(0, Date.now() / 1000 - sec);
+    if (s < 60) return "just now";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    if (s < 86400) return Math.floor(s / 3600) + "h ago";
+    return Math.floor(s / 86400) + "d ago";
+  }
+  const money = (x) => "$" + Number(x || 0).toFixed(Number(x || 0) < 0.1 ? 3 : 2);
+  const engineName = (e) => ({ opencode: "OpenCode", pi: "Pi", image: "Images", video: "Videos" })[e] || "Built-in";
+
+  function inline(text, into) {
+    const re = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+    let pos = 0, m;
+    while ((m = re.exec(text))) {
+      into.append(text.slice(pos, m.index));
+      into.append(m[1] ? el("b", "", m[1]) : el("code", "", m[2]));
+      pos = re.lastIndex;
+    }
+    into.append(text.slice(pos));
+  }
+  function markdown(text) {
+    const root = el("div", "md");
+    const blocks = text.split(/^```[^\n]*\n?/m);
+    blocks.forEach((block, i) => {
+      if (i % 2 === 1) {
+        const pre = el("pre");
+        pre.append(el("code", "", block.replace(/\n$/, "")));
+        root.append(pre);
+        return;
+      }
+      block.split(/\n{2,}/).forEach((para) => {
+        if (!para.trim()) return;
+        const p = el("p");
+        para.split("\n").forEach((line, j) => {
+          if (j) p.append(document.createElement("br"));
+          const head = /^#+\s+(.*)/.exec(line);
+          const bullet = /^(\s*)[-*]\s+(.*)/.exec(line);
+          if (head) { const h = el("h"); inline(head[1], h); p.append(h); }
+          else if (bullet) { p.append(bullet[1] + "• "); inline(bullet[2], p); }
+          else inline(line, p);
+        });
+        root.append(p);
+      });
+    });
+    return root;
+  }
+  function toolLabel(name, args) {
+    const a = (k) => { const v = String(args[k] || "").split("\n")[0]; return v.length > 80 ? v.slice(0, 77) + "…" : v; };
+    switch (name) {
+      case "bash": return `Bash(${a("command")})`;
+      case "shell": return `Shell(${a("command")})`;
+      case "read": case "read_file": return `Read(${a("path")})`;
+      case "write": case "write_file": return `Write(${a("path")})`;
+      case "edit": case "edit_file": return `Edit(${a("path")})`;
+      case "ls": case "list_dir": return `List(${a("path") || "."})`;
+      case "grep": return `Grep(${a("pattern")})`;
+      case "find": return `Find(${a("pattern")})`;
+      case "glob": return `Glob(${a("pattern")})`;
+      case "question": return "Question";
+      default: { const v = Object.values(args).find((x) => typeof x === "string"); return `${name}(${v ? v.split("\n")[0].slice(0, 60) : "…"})`; }
+    }
+  }
+  const parseArgs = (s) => { try { return typeof s === "string" ? JSON.parse(s) : (s || {}); } catch (_) { return {}; } };
+
+  // ---------------------------------------------------------------- session list
+  const inTab = (s) => {
+    if (!S.tab) return true;
+    const engines = S.info.engines || [];
+    const home = engines.includes(s.engine) ? s.engine : engines.find((e) => !["opencode", "image", "video"].includes(e));
+    return home === S.tab;
+  };
+
+  function renderTabs() {
+    const tabs = $("tabs");
+    const engines = (S.info && S.info.engines) || [];
+    tabs.hidden = engines.length < 2 || !!S.session;
+    tabs.replaceChildren(...engines.map((e) => {
+      const b = el("button", e === S.tab ? "on" : "", engineName(e));
+      b.onclick = () => { S.tab = e; try { localStorage.setItem("lllm_tab", e); } catch (_) {} renderList(); };
+      return b;
+    }));
+  }
+
+  function renderList() {
+    renderTabs();
+    const list = $("list");
+    const shown = S.sessions.filter((s) => inTab(s) && !!s.archived === S.showArchived);
+    const archived = S.sessions.filter((s) => inTab(s) && s.archived).length;
+    $("archived").hidden = !S.showArchived && archived === 0;
+    $("archived").textContent = S.showArchived ? "← Active" : `Archived ${archived}`;
+    $("title").textContent = S.showArchived ? "Archived" : "lllm";
+    if (!shown.length) { list.replaceChildren(el("div", "empty", S.showArchived ? "Nothing archived" : "No sessions yet")); return; }
+    list.replaceChildren(...shown.map((s) => {
+      const row = el("div", "row");
+      const main = el("div", "main");
+      const t = el("div", "t");
+      if (s.generating) t.append(el("span", "gen"));
+      t.append(s.title || "(untitled)");
+      main.append(t);
+      if (s.preview) main.append(el("div", "p", s.preview));
+      main.append(el("div", "m", [s.model, s.message_count ? s.message_count + " msgs" : "", ago(s.updated)].filter(Boolean).join(" · ")));
+      main.onclick = () => openSession(s.id);
+      const acts = el("div", "acts");
+      const act = (label, title, fn) => { const b = el("button", "", label); b.title = title; b.onclick = guard(fn); acts.append(b); };
+      act("✎", "Rename", async () => {
+        const title = prompt("Rename session", s.title || "");
+        if (title && title.trim()) { await rpc("update_session", { session: s.id, title }); await loadSessions(); }
+      });
+      act(s.archived ? "↺" : "▣", s.archived ? "Unarchive" : "Archive", async () => {
+        await rpc("update_session", { session: s.id, archived: !s.archived });
+        await loadSessions();
+      });
+      act("✕", "Delete", async () => {
+        if (!confirm(`Delete "${s.title || "(untitled)"}"?`)) return;
+        await rpc("delete_session", { session: s.id });
+        await loadSessions();
+      });
+      row.append(main, acts);
+      return row;
+    }));
+  }
+
+  async function loadSessions() {
+    const data = await rpc("list_sessions");
+    S.sessions = data.sessions || [];
+    if (data.warning) notice(data.warning);
+    if (!S.session) renderList();
+  }
+
+  // ---------------------------------------------------------------- views
+  function showList() {
+    stopPolling();
+    S.session = null;
+    S.messages = [];
+    $("list").hidden = false;
+    $("chat").hidden = true;
+    $("footer").hidden = true;
+    $("back").hidden = !S.showArchived;
+    $("new").hidden = S.showArchived;
+    setState(`${S.info.host} · ${S.info.engine}`, "ok");
+    renderList();
+    loadSessions().catch((e) => notice(e.message));
+  }
+
+  async function openSession(id, push = true) {
+    if (push) history.pushState({ session: id }, "");
+    $("list").hidden = true;
+    $("tabs").hidden = true;
+    $("new").hidden = true;
+    $("back").hidden = false;
+    $("chat").hidden = false;
+    $("footer").hidden = false;
+    $("archived").hidden = true;
+    Object.assign(S, { pendingApproval: null, pendingForm: null, live: {}, attachment: null, estimate: null, videoStatus: null });
+    $("chat").replaceChildren(el("div", "empty", "Loading…"));
+    await reload(id);
+  }
+
+  function applyDetail(d) {
+    S.session = d;
+    S.messages = d.messages || [];
+    S.pendingApproval = d.pending_approval ? { ...d.pending_approval, session: d.id } : null;
+    S.pendingForm = d.pending_form || null;
+    if (!S.ours) S.generatingSince = d.generating ? (S.generatingSince || Date.now()) : null;
+  }
+
+  async function reload(id) {
+    const d = (await rpc("get_session", { session: id })).session;
+    if (S.ours) return;
+    applyDetail(d);
+    if (d.engine === "video") refreshEstimate();
+    renderChat();
+    if (d.generating) startPolling(id); else stopPolling();
+  }
+
+  function startPolling(id) {
+    stopPolling();
+    S.pollTimer = setInterval(guard(async () => {
+      if (!S.session || S.session.id !== id || S.ours) return stopPolling();
+      const d = (await rpc("get_session", { session: id })).session;
+      applyDetail(d);
+      renderChat();
+      if (!d.generating) { stopPolling(); if (d.engine === "video") refreshEstimate(); }
+    }), 2000);
+  }
+  function stopPolling() { clearInterval(S.pollTimer); S.pollTimer = null; }
+
+  async function refreshEstimate() {
+    if (!S.session || S.session.engine !== "video") return;
+    try { S.estimate = await rpc("estimate_video", { session: S.session.id }); } catch (e) { S.estimate = null; notice(e.message); }
+    renderFooter();
+  }
+
+  // ---------------------------------------------------------------- transcript
+  function mediaImage(sid, name, small) {
+    const box = el("div", "media");
+    const img = el("img");
+    img.alt = name;
+    blobUrl(imagePath(sid, name)).then((u) => { img.src = u; }).catch((e) => box.replaceChildren(el("span", "tail err", e.message)));
+    img.onclick = () => viewImage(sid, name);
+    box.append(img);
+    if (small) box.classList.add("small");
+    return box;
+  }
+
+  function renderChat() {
+    const d = S.session;
+    if (!d) return;
+    const log = $("chat");
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    $("title").textContent = d.title || "New session";
+    const cwd = d.agent && d.cwd ? " · " + d.cwd : "";
+    setState(`${S.info.host}${cwd}`, S.generatingSince ? "busy" : "ok");
+
+    const nodes = [];
+    const w = el("div", "welcome");
+    w.append(el("b", "", "✻ Welcome to lllm"), document.createElement("br"));
+    w.append(`  ${d.provider} · ${d.model}`, document.createElement("br"));
+    if (d.engine === "image") w.append("  images · describe a picture, or attach one (+) to edit it");
+    else if (d.engine === "video") w.append("  videos · describe a clip, optionally with a first frame (+); each clip costs money");
+    else if (d.agent) w.append(`  ${engineName(d.engine)} agent · ${d.permission_mode} · ${d.cwd}`);
+    else w.append("  chat only");
+    nodes.push(w);
+
+    const results = {};
+    S.messages.forEach((m) => { if (m.role === "tool") results[m.tool_call_id] = m; });
+    const replyIndex = S.messages.map((m) => m.role).lastIndexOf("assistant");
+    S.messages.forEach((m, i) => {
+      if (m.role === "tool") return;
+      if (m.role === "user") {
+        const u = el("div", "user", m.content);
+        (m.images || []).forEach((n) => u.append(mediaImage(d.id, n, true)));
+        nodes.push(u);
+        return;
+      }
+      const streaming = !!S.generatingSince && i === replyIndex;
+      const a = el("div", "asst");
+      if (m.thinking) {
+        const t = el("div", "think", "▸ ✻ Thinking");
+        const body = el("div", "body", m.thinking.trim());
+        body.hidden = !(streaming && !m.content);
+        t.onclick = () => { body.hidden = !body.hidden; };
+        t.append(body);
+        a.append(t);
+      }
+      (m.images || []).forEach((n) => a.append(mediaImage(d.id, n)));
+      (m.videos || []).forEach((n) => {
+        const p = el("div", "play");
+        p.append(el("b", "", "▶"), "Play video", el("span", "hint", n));
+        p.onclick = () => playVideo(d.id, n);
+        a.append(p);
+      });
+      const media = (m.images || []).length || (m.videos || []).length;
+      const calls = m.tool_calls || [];
+      if (m.content || (!streaming && !calls.length && !media)) {
+        const say = el("div", "say" + (streaming ? " streaming" : ""));
+        say.append(el("span", "bullet", "●"), markdown(m.content || " "));
+        a.append(say);
+      }
+      calls.forEach((c) => a.append(toolView(c, results[c.id], S.live[c.id])));
+      const note = { cancelled: "Interrupted by user", interrupted: "Interrupted (relay stopped)", error: "Error: " + (m.error || "unknown") }[m.status];
+      const st = m.stats || {};
+      const stats = [st.eval_count ? st.eval_count + " tokens" : "", st.tokens_per_sec ? st.tokens_per_sec.toFixed(1) + " tok/s" : "",
+        st.wall_sec ? st.wall_sec.toFixed(1) + "s" : "", st.cost_usd ? money(st.cost_usd) : ""].filter(Boolean).join(" · ");
+      if (note) a.append(el("div", "tail err", note));
+      else if (stats && !streaming) a.append(el("div", "tail", stats));
+      nodes.push(a);
+    });
+    if (S.generatingSince) {
+      const secs = Math.round((Date.now() - S.generatingSince) / 1000);
+      const wk = el("div", "working", "✻ Generating… ");
+      wk.append(el("span", "", `(${S.videoStatus ? S.videoStatus + " · " : ""}${secs}s · ■ to interrupt)`));
+      nodes.push(wk);
+    }
+    log.replaceChildren(...nodes);
+    if (atBottom || S.ours) log.scrollTop = log.scrollHeight;
+    renderFooter();
+  }
+
+  function toolView(call, result, live) {
+    const fn = call.function || {};
+    const args = parseArgs(fn.arguments);
+    const v = el("div", "tool");
+    const head = el("div", "head");
+    const state = !result ? ["○", "wait"] : result.ok ? ["●", "ok"] : ["●", "err"];
+    head.append(el("span", "d " + state[1], state[0] + " "), toolLabel(fn.name, args));
+    v.append(head);
+    const out = ((result && result.content) || live || "").replace(/\s+$/, "");
+    if (out) {
+      const lines = out.split("\n");
+      const o = el("div", "out", lines.length > 4 ? lines.slice(0, 4).join("\n") : out);
+      v.append(o);
+      if (lines.length > 4) {
+        const more = el("div", "more", `… +${lines.length - 4} lines (tap to expand)`);
+        v.append(more);
+        v.onclick = () => { const open = more.hidden; o.textContent = open ? lines.slice(0, 4).join("\n") : out; more.hidden = !open; };
+      }
+    }
+    const how = { deny: "denied", timeout: "not approved in time", cancelled: "not run" }[result && result.approval];
+    if (how) v.append(el("div", "tail err", how));
+    return v;
+  }
+
+  // ---------------------------------------------------------------- footer: prompt, cards, meta
+  function renderFooter() {
+    const d = S.session;
+    if (!d) return;
+    const card = $("card");
+    card.replaceChildren();
+    $("composer").hidden = false;
+    if (S.pendingForm) { card.append(formCard(S.pendingForm)); $("composer").hidden = true; }
+    else if (S.pendingApproval) card.append(approvalCard(S.pendingApproval));
+
+    const media = d.engine === "image" || d.engine === "video";
+    $("attach").hidden = !media;
+    const att = $("attachment");
+    att.hidden = !(media && S.attachment);
+    if (S.attachment) {
+      const img = el("img");
+      if (S.attachment.ref) blobUrl(imagePath(d.id, S.attachment.ref)).then((u) => { img.src = u; });
+      else img.src = S.attachment.preview;
+      const x = el("button", "", "✕");
+      x.onclick = () => { S.attachment = null; renderFooter(); };
+      att.replaceChildren(img, d.engine === "video" ? "first frame" : "edit this image", x);
+    }
+    const input = $("input");
+    input.placeholder = d.engine === "image" ? (S.attachment ? "How should it change?" : "Describe an image…")
+      : d.engine === "video" ? (S.attachment ? "What happens next?" : "Describe a video…") : `Message ${d.model}…`;
+    const send = $("send");
+    send.textContent = S.generatingSince ? "■" : "➤";
+    send.classList.toggle("stop", !!S.generatingSince);
+    send.setAttribute("aria-label", S.generatingSince ? "Interrupt" : "Send");
+
+    const meta = $("meta");
+    const grow = el("div", "grow");
+    const model = el("button", "", d.model);
+    model.onclick = guard(pickModel);
+    grow.append(model);
+    if (d.engine === "video" && S.estimate) {
+      const e = S.estimate;
+      const b = el("button", "acc", `· ${e.resolution} · ${e.duration}s · ~${money(e.cost_usd)}`);
+      b.onclick = videoSettings;
+      grow.append(b);
+    }
+    if (d.agent) {
+      const b = el("button", d.permission_mode === "auto" ? "red" : "acc", "· " + d.permission_mode);
+      b.title = "Tap to cycle ask → auto-read → auto";
+      b.onclick = guard(async () => {
+        const modes = ["ask", "auto-read", "auto"];
+        const next = modes[(modes.indexOf(d.permission_mode) + 1) % modes.length];
+        applyUpdate(await rpc("update_session", { session: d.id, permission_mode: next }));
+      });
+      grow.append(b);
+    }
+    meta.replaceChildren(grow);
+    const locked = d.engine === "pi" && S.messages.length;
+    if (d.agent && d.cwd && !locked) {
+      const b = el("button", S.generatingSince ? "" : "acc", "edit folder");
+      b.disabled = !!S.generatingSince;
+      b.onclick = () => pickFolder(d.cwd);
+      meta.append(b);
+    }
+  }
+
+  function applyUpdate(data) {
+    const d = data.session;
+    S.session = { ...S.session, ...d, messages: S.session.messages };
+    renderChat();
+  }
+
+  function approvalCard(p) {
+    const args = parseArgs(p.arguments);
+    const c = el("div", "card");
+    c.append(el("div", "h", `Allow ${toolLabel(p.name, args)}?`));
+    const diff = (a, b) => "- " + String(a).replace(/\n/g, "\n- ") + "\n+ " + String(b).replace(/\n/g, "\n+ ");
+    let detail = JSON.stringify(args, null, 2);
+    if (args.command) detail = args.command;
+    else if (args.content !== undefined) detail = String(args.content).slice(0, 1500);
+    else if (args.oldString !== undefined) detail = diff(args.oldString, args.newString);
+    else if (args.old_string !== undefined) detail = diff(args.old_string, args.new_string);
+    else if (Array.isArray(args.edits)) detail = args.edits.map((e) => diff(e.oldText, e.newText)).join("\n⋯\n");
+    c.append(el("pre", "", detail));
+    const note = el("input");
+    note.type = "text";
+    note.placeholder = "optional note if you deny…";
+    c.append(note);
+    const btns = el("div", "btns");
+    const go = (decision, label, cls) => {
+      const b = el("button", "btn " + cls, label);
+      b.onclick = guard(async () => {
+        S.pendingApproval = null;
+        renderFooter();
+        await rpc("approve", { session: p.session || S.session.id, call_id: p.call_id, decision, note: decision === "deny" ? note.value.trim() || null : null });
+      });
+      btns.append(b);
+    };
+    go("allow", "Allow", "");
+    go("allow_session", "Always", "o");
+    go("deny", "Deny", "r");
+    c.append(btns);
+    const save = p.save || [];
+    c.append(el("div", "hint", save.length ? `Always = OpenCode remembers this for the whole project: ${p.name} ${save.join(", ")}`
+      : `Always = allow ${p.name} for the rest of this session`));
+    return c;
+  }
+
+  function formCard(f) {
+    const c = el("div", "card");
+    c.append(el("div", "h", f.title || "Question"));
+    const answers = {};
+    const fields = (f.fields || []).filter((x) => !x.hidden);
+    fields.forEach((x) => {
+      if (x.default !== undefined) answers[x.key] = Array.isArray(x.default) ? new Set(x.default) : x.default;
+      if (x.type === "external") { c.append(el("div", "hint", `${x.title || x.key}: ${x.url}`)); return; }
+      if (x.title) c.append(el("div", "", x.title));
+      if (x.description) c.append(el("div", "hint", x.description));
+      const group = el("div");
+      const redraw = () => group.querySelectorAll(".choice").forEach((b) => {
+        const v = b.dataset.v, cur = answers[x.key];
+        const on = x.type === "multiselect" ? cur instanceof Set && cur.has(v) : String(cur) === v;
+        b.classList.toggle("on", on);
+        b.querySelector(".s").textContent = on ? "● " : "○ ";
+      });
+      const choice = (value, label, desc) => {
+        const b = el("button", "choice");
+        b.type = "button";
+        b.dataset.v = String(value);
+        b.append(el("span", "s", "○ "), label);
+        if (desc) b.append(el("small", "", desc));
+        b.onclick = () => {
+          if (x.type === "multiselect") {
+            const set = answers[x.key] instanceof Set ? answers[x.key] : new Set();
+            set.has(value) ? set.delete(value) : set.add(value);
+            answers[x.key] = set;
+          } else answers[x.key] = value;
+          redraw();
+        };
+        group.append(b);
+      };
+      if (x.type === "boolean") { choice(true, "Yes"); choice(false, "No"); }
+      else (x.options || []).forEach((o) => choice(o.value, o.label, o.description));
+      if (!(x.options || []).length && x.type !== "boolean" || x.custom) {
+        const t = el("input");
+        t.type = "text";
+        t.placeholder = (x.options || []).length ? "or type your own answer…" : (x.placeholder || "");
+        t.oninput = () => { answers[x.key] = t.value; redraw(); };
+        group.append(t);
+      }
+      c.append(group);
+      redraw();
+    });
+    const btns = el("div", "btns");
+    const send = el("button", "btn", "Send");
+    send.onclick = guard(async () => {
+      const answer = {};
+      fields.forEach((x) => {
+        let v = answers[x.key];
+        if (v instanceof Set) v = [...v];
+        if (x.type === "integer" && typeof v === "string") v = parseInt(v, 10);
+        if (x.type === "number" && typeof v === "string") v = parseFloat(v);
+        if (v !== undefined && v !== "" && !(Array.isArray(v) && !v.length) && !Number.isNaN(v)) answer[x.key] = v;
+      });
+      S.pendingForm = null;
+      renderFooter();
+      await rpc("form_reply", { session: f.sessionID, form_id: f.id, answer });
+    });
+    const skip = el("button", "btn o", "Skip");
+    skip.onclick = guard(async () => { S.pendingForm = null; renderFooter(); await rpc("form_cancel", { session: f.sessionID, form_id: f.id }); });
+    btns.append(send, skip);
+    c.append(btns);
+    return c;
+  }
+
+  // ---------------------------------------------------------------- sending and streaming
+  async function submit() {
+    const d = S.session;
+    const text = $("input").value.trim();
+    if (!d || !text || S.generatingSince) return;
+    if (d.engine === "video") {
+      const e = await rpc("estimate_video", { session: d.id });
+      S.estimate = e;
+      renderFooter();
+      const ok = await modal(e.allowed ? "Generate this video?" : "Daily video budget reached",
+        el("div", "", `About ${money(e.cost_usd)}: ${e.duration} s at ${e.resolution} with ${e.model}.\n` +
+          `Today: ${money(e.spent_today_usd)} of ${money(e.daily_cap_usd)}.` +
+          (e.allowed ? "" : "\n\nRaise video.daily_cap_usd in the relay config, or pick a cheaper model, resolution or length.")),
+        e.allowed ? [["Cancel", false, "o"], [`Generate · ${money(e.cost_usd)}`, true, ""]] : [["Close", false, "o"]]);
+      if (!ok) return;
+    }
+    const images = S.attachment ? [S.attachment.ref ? { ref: S.attachment.ref } : { data: S.attachment.data }] : [];
+    S.attachment = null;
+    $("input").value = "";
+    autosize();
+    stopPolling();
+    S.messages = [...S.messages, { role: "user", content: text, images: images.filter((i) => i.ref).map((i) => i.ref) },
+      { role: "assistant", content: "", partial: true }];
+    S.generatingSince = Date.now();
+    S.ours = true;
+    renderChat();
+    let seq;
+    try {
+      seq = (await post("/api/chat", { session: d.id, text, images })).seq;
+    } catch (e) {
+      S.ours = false;
+      S.generatingSince = null;
+      S.messages = S.messages.slice(0, -2);
+      renderChat();
+      throw e;
+    }
+    stream(d.id, seq);
+  }
+
+  const reply = () => { for (let i = S.messages.length - 1; i >= 0; i--) if (S.messages[i].role === "assistant") return S.messages[i]; return null; };
+
+  async function stream(sid, seq) {
+    let finished = false, failures = 0;
+    while (!finished && S.session && S.session.id === sid) {
+      let batch;
+      try {
+        const r = await fetch(`/api/events?session=${encodeURIComponent(sid)}&since=${seq}`, { headers: AUTH });
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status);
+        batch = await r.json();
+        failures = 0;
+      } catch (e) {
+        if (++failures > 5) { notice("Lost the stream: " + e.message); break; }
+        await new Promise((res) => setTimeout(res, 2000));
+        continue;
+      }
+      for (const ev of batch.events) {
+        seq = ev.seq;
+        const r = reply();
+        switch (ev.type) {
+          case "delta": if (r) r.content += ev.text; break;
+          case "thinking": if (r) r.thinking = (r.thinking || "") + ev.text; break;
+          case "tool_call": {
+            const known = S.messages.some((m) => (m.tool_calls || []).some((c) => c.id === ev.call_id));
+            if (r && !known) r.tool_calls = [...(r.tool_calls || []), { id: ev.call_id, function: { name: ev.name, arguments: JSON.stringify(ev.arguments) } }];
+            if (ev.needs_approval) S.pendingApproval = { session: sid, call_id: ev.call_id, name: ev.name, arguments: ev.arguments, save: ev.save || [] };
+            break;
+          }
+          case "tool_output": S.live[ev.call_id] = (S.live[ev.call_id] || "") + ev.text; break;
+          case "tool_result":
+            S.messages.push({ role: "tool", tool_call_id: ev.call_id, content: ev.output, ok: ev.ok, approval: ev.approval });
+            delete S.live[ev.call_id];
+            if (S.pendingApproval && S.pendingApproval.call_id === ev.call_id) S.pendingApproval = null;
+            break;
+          case "approval_resolved": if (S.pendingApproval && S.pendingApproval.call_id === ev.call_id) S.pendingApproval = null; break;
+          case "form": S.pendingForm = ev.form; break;
+          case "form_resolved": if (S.pendingForm && S.pendingForm.id === ev.form_id) S.pendingForm = null; break;
+          case "turn": S.messages.push({ role: "assistant", content: "", partial: true }); break;
+          case "progress": S.videoStatus = ev.status; break;
+          case "error": notice(ev.error); finished = true; break;
+          case "end": finished = true; if (ev.status === "error" && ev.error) notice(ev.error); break;
+        }
+      }
+      if (!batch.running) finished = true;
+      if (S.session && S.session.id === sid) renderChat();
+    }
+    S.ours = false;
+    S.generatingSince = null;
+    S.videoStatus = null;
+    S.pendingApproval = null;
+    S.live = {};
+    if (S.session && S.session.id === sid) await reload(sid).catch((e) => notice(e.message));
+  }
+
+  // ---------------------------------------------------------------- dialogs
+  function modal(title, body, buttons, full) {
+    return new Promise((resolve) => {
+      const m = $("modal"), box = m.querySelector(".box");
+      m.classList.toggle("full", !!full);
+      const done = (v) => { m.hidden = true; resolve(v); };
+      const h = el("h3", "", title);
+      const scroll = el("div", "scroll");
+      scroll.style.whiteSpace = "pre-wrap";
+      scroll.append(body);
+      const btns = el("div", "btns");
+      buttons.forEach(([label, value, cls]) => {
+        const b = el("button", "btn " + (cls || ""), label);
+        b.onclick = () => done(typeof value === "function" ? value() : value);
+        btns.append(b);
+      });
+      box.replaceChildren(h, scroll, btns);
+      m.onclick = (e) => { if (e.target === m) done(false); };
+      m.hidden = false;
+    });
+  }
+
+  async function pickModel() {
+    const d = S.session;
+    const provider = d.provider;
+    const models = (await rpc("list_models", provider ? { provider } : {})).models;
+    const body = el("div");
+    let chosen = null;
+    const p = new Promise((res) => {
+      models.forEach((name) => {
+        const b = el("button", "choice" + (name === d.model ? " on" : ""));
+        b.append(el("span", "s", name === d.model ? "● " : "○ "), name);
+        b.onclick = () => { chosen = name; $("modal").hidden = true; res(); };
+        body.append(b);
+      });
+    });
+    modal("Model", body, [["Close", false, "o"]]);
+    await p;
+    if (!chosen) return;
+    applyUpdate(await rpc("update_session", { session: d.id, model: chosen }));
+    notice("Model set to " + chosen);
+    if (d.engine === "video") refreshEstimate();
+  }
+
+  async function pickFolder(start) {
+    let path = start;
+    const body = el("div");
+    const field = el("input");
+    field.type = "text";
+    field.style.width = "100%";
+    const list = el("div");
+    const open = guard(async (target) => {
+      list.replaceChildren(el("div", "hint", "Loading…"));
+      const r = await rpc("list_dirs", { path: target });
+      path = r.path;
+      field.value = r.path;
+      const items = [];
+      if (r.parent) { const up = el("button", "folder", "↑ .."); up.onclick = () => open(r.parent); items.push(up); }
+      r.dirs.forEach((n) => { const b = el("button", "folder", n + "/"); b.onclick = () => open(r.path.replace(/\/$/, "") + "/" + n); items.push(b); });
+      if (!r.dirs.length) items.push(el("div", "hint", "No subfolders"));
+      list.replaceChildren(...items);
+    });
+    field.onkeydown = (e) => { if (e.key === "Enter") open(field.value.trim()); };
+    body.append(field, list);
+    open(start);
+    const use = await modal("Working folder", body, [["Cancel", false, "o"], ["Use this folder", () => field.value.trim() || path, ""]]);
+    if (!use) return;
+    try {
+      applyUpdate(await rpc("update_session", { session: S.session.id, cwd: use }));
+      notice("Folder: " + S.session.cwd);
+    } catch (e) { notice(e.message); }
+  }
+
+  async function videoSettings() {
+    const e = S.estimate;
+    if (!e) return;
+    let resolution = e.resolution, duration = e.duration;
+    const body = el("div");
+    const group = (label, values, get, set, fmt) => {
+      body.append(el("div", "hint", label));
+      const bs = values.map((v) => {
+        const b = el("button", "choice");
+        b.onclick = () => { set(v); bs.forEach((x, i) => { const on = values[i] === get(); x.classList.toggle("on", on); x.querySelector(".s").textContent = on ? "● " : "○ "; }); };
+        b.append(el("span", "s", v === get() ? "● " : "○ "), fmt(v));
+        b.classList.toggle("on", v === get());
+        body.append(b);
+        return b;
+      });
+    };
+    group("Resolution", e.resolutions, () => resolution, (v) => { resolution = v; }, (v) => v);
+    group("Length", [5, 10], () => duration, (v) => { duration = v; }, (v) => v + " seconds");
+    body.append(el("div", "hint", "Change the model by tapping its name."));
+    if (!await modal("Video settings", body, [["Cancel", false, "o"], ["Apply", true, ""]])) return;
+    try {
+      applyUpdate(await rpc("update_session", { session: S.session.id, options: { resolution, duration } }));
+      await refreshEstimate();
+    } catch (err) { notice(err.message); }
+  }
+
+  function viewImage(sid, name) {
+    const box = el("div", "media");
+    const img = el("img");
+    blobUrl(imagePath(sid, name)).then((u) => { img.src = u; });
+    box.append(img);
+    modal(name, box, [
+      ["Save", () => { saveBlob(imagePath(sid, name), `lllm-${sid}-${name}`); return false; }, ""],
+      ["Edit", () => { S.attachment = { ref: name }; renderFooter(); return false; }, "o"],
+      ["Close", false, "o"],
+    ], true);
+  }
+
+  function playVideo(sid, name) {
+    const box = el("div", "media");
+    box.append(el("div", "hint", "Loading video…"));
+    blobUrl(videoPath(sid, name)).then((u) => {
+      const v = el("video");
+      v.src = u; v.controls = true; v.autoplay = true; v.loop = true; v.playsInline = true;
+      box.replaceChildren(v);
+    }).catch((e) => box.replaceChildren(el("div", "tail err", e.message)));
+    modal(name, box, [["Save", () => { saveBlob(videoPath(sid, name), `lllm-${sid}-${name}`); return false; }, ""], ["Close", false, "o"]], true);
+  }
+
+  async function saveBlob(path, filename) {
+    try {
+      const a = el("a");
+      a.href = await blobUrl(path);
+      a.download = filename;
+      document.body.append(a);
+      a.click();
+      a.remove();
+    } catch (e) { notice(e.message); }
+  }
+
+  // ---------------------------------------------------------------- attachments
+  function shrink(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+        const c = document.createElement("canvas");
+        c.width = Math.round(img.width * scale);
+        c.height = Math.round(img.height * scale);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        const dataUrl = c.toDataURL("image/jpeg", 0.9);
+        resolve({ preview: dataUrl, data: dataUrl.split(",")[1] });
+      };
+      img.onerror = () => reject(new Error("Not an image"));
+      img.src = url;
+    });
+  }
+  $("attach").onclick = () => $("file").click();
+  $("file").onchange = guard(async () => {
+    const f = $("file").files[0];
+    $("file").value = "";
+    if (!f) return;
+    S.attachment = await shrink(f);
+    renderFooter();
+  });
+
+  // ---------------------------------------------------------------- wiring
+  function autosize() {
+    const t = $("input");
+    t.style.height = "auto";
+    t.style.height = Math.min(t.scrollHeight, innerHeight * 0.4) + "px";
+  }
+  $("input").addEventListener("input", autosize);
+  $("input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); $("composer").requestSubmit(); }
+  });
+  $("composer").onsubmit = guard(async (e) => {
+    e.preventDefault();
+    if (S.generatingSince) { await rpc("cancel", { session: S.session.id }); return; }
+    await submit();
+  });
+  $("back").onclick = () => {
+    if (S.session) history.back();
+    else if (S.showArchived) { S.showArchived = false; showList(); }
+  };
+  window.onpopstate = () => { if (S.session) showList(); };
+  $("archived").onclick = () => { S.showArchived = !S.showArchived; showList(); };
+  $("refresh").onclick = guard(async () => { if (S.session) await reload(S.session.id); else await loadSessions(); });
+  $("new").onclick = guard(async () => {
+    const d = (await rpc("new_session", S.tab ? { engine: S.tab } : {})).session;
+    history.pushState({ session: d.id }, "");
+    await openSession(d.id, false);
+  });
+  setInterval(() => { if (S.generatingSince && S.session) renderChat(); }, 1000);
+  setInterval(() => { if (!S.session) loadSessions().catch(() => {}); }, 20000);
+
+  (async () => {
+    if (!TOKEN) {
+      setState("no access token: open the link you were given (…/#t=…)", "err");
+      $("list").replaceChildren(el("div", "empty", "This page needs its private link."));
+      return;
+    }
+    try {
+      S.info = await rpc("info");
+    } catch (e) {
+      setState(e.message, "err");
+      $("list").replaceChildren(el("div", "empty", e.message));
+      return;
+    }
+    const engines = S.info.engines || [];
+    if (engines.length > 1 && !engines.includes(S.tab)) S.tab = engines.includes(S.info.engine) ? S.info.engine : engines[0];
+    if (engines.length < 2) S.tab = null;
+    showList();
+    if (START) openSession(START).catch((e) => notice(e.message));
+  })();
+})();

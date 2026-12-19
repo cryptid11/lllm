@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#141413">
+<title>lllm</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="bar">
+  <button id="back" class="iconbtn" type="button" aria-label="Back to sessions" hidden>←</button>
+  <div class="names">
+    <div id="title" class="title">lllm</div>
+    <div class="state"><span id="dot" class="dot" aria-hidden="true"></span><span id="state">connecting…</span></div>
+  </div>
+  <div class="right">
+    <button id="archived" class="textbtn" type="button" hidden></button>
+    <button id="refresh" class="iconbtn" type="button" aria-label="Refresh" title="Refresh">⟳</button>
+  </div>
+</header>
+
+<nav id="tabs" class="tabs" hidden></nav>
+
+<main id="list" class="list"></main>
+
+<main id="chat" class="log" hidden></main>
+
+<footer id="footer" class="footer" hidden>
+  <div id="card"></div>
+  <div id="attachment" class="attachment" hidden></div>
+  <form id="composer" class="composer" autocomplete="off">
+    <span class="prompt">&gt;</span>
+    <textarea id="input" rows="1" placeholder="Message…" enterkeyhint="send"></textarea>
+    <button id="attach" class="iconbtn" type="button" aria-label="Attach an image" hidden>+</button>
+    <input id="file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+    <button id="send" class="send" type="submit" aria-label="Send">➤</button>
+  </form>
+  <div id="meta" class="meta"></div>
+</footer>
+
+<button id="new" class="fab" type="button" hidden>+ New session</button>
+<div id="notice" class="notice" role="status" hidden></div>
+<div id="modal" class="modal" hidden><div class="box"></div></div>
+<script src="/app.js"></script>
+</body>
+</html>
