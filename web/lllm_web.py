@@ -344,10 +344,16 @@ def cmd_serve(args):
     if not read_tokens():
         print(f"no tokens yet: run `{sys.argv[0]} tokens add <label>` first", file=sys.stderr)
         return 1
-    server = Server(("127.0.0.1", args.port), Handler)
-    server.app = App(load_relay())
-    print(f"lllm-web on http://127.0.0.1:{args.port} (tokens in {TOKENS_DIR})", flush=True)
-    server.serve_forever()
+    app = App(load_relay())
+    servers = []
+    for host in args.bind or ["127.0.0.1"]:
+        server = Server((host, args.port), Handler)
+        server.app = app
+        servers.append(server)
+        print(f"lllm-web on http://{host}:{args.port} (tokens in {TOKENS_DIR})", flush=True)
+    for server in servers[1:]:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    servers[0].serve_forever()
 
 
 def main(argv=None):
@@ -355,6 +361,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("serve")
     p.add_argument("--port", type=int, default=int(os.environ.get("LLLM_WEB_PORT", 18772)))
+    p.add_argument("--bind", action="append", help="address to listen on (repeatable; default 127.0.0.1). "
+                   "Only use private ones, such as a Tailscale address")
     p = sub.add_parser("tokens")
     p.add_argument("action", choices=["list", "add", "revoke", "link"])
     p.add_argument("label", nargs="?")
