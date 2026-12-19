@@ -397,15 +397,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlsplit(self.path)
+        # Read the body before any early answer: on a kept-alive connection (the reverse proxy
+        # reuses them) an unread body would be taken as the start of the next request.
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY:
+            self.close_connection = True
+            return self._send(413, {"error": "request too large"})
+        body = self.rfile.read(length) if length else b""
         if not u.path.startswith("/api/"):
             return self._send(404, {"error": "not found"})
         if not self._authed():
             return
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
-            return self._send(413, {"error": "request too large"})
         try:
-            req = json.loads(self.rfile.read(length) or b"{}")
+            req = json.loads(body or b"{}")
             if not isinstance(req, dict):
                 raise ValueError("expected a JSON object")
         except ValueError as e:

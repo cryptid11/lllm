@@ -96,6 +96,20 @@ class WebTest(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.guest}/") as r:
             self.assertEqual(r.status, 200)
 
+    def test_refused_request_does_not_corrupt_the_kept_alive_connection(self):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.personal, timeout=10)
+        body = json.dumps({"op": "info"})
+        conn.request("POST", "/api/rpc", body, {"Content-Type": "application/json"})  # no token
+        r = conn.getresponse()
+        r.read()
+        self.assertEqual(r.status, 401)
+        conn.request("POST", "/api/rpc", body, {"Content-Type": "application/json",
+                                                "Authorization": "Bearer " + self.tokens["rod"]})
+        r = conn.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())["data"]["engine"]), (200, "builtin"))
+        conn.close()
+
     def test_guests_see_only_their_own_sessions(self):
         mine = self.rpc(self.personal, "rod", "new_session")[1]["data"]["session"]
         alice = self.rpc(self.guest, "alice", "new_session")[1]["data"]["session"]
