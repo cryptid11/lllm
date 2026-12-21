@@ -110,6 +110,20 @@ class VideoEngineTest(unittest.TestCase):
         self.assertEqual(len(data), size)
         self.assertIn("invalid video name", self.client.call("get_file", session=s["id"], name="../x")["error"])
 
+    def test_several_pictures_become_reference_images(self):
+        s = self.session()
+        two = [{"data": base64.b64encode(JPEG).decode()}, {"data": base64.b64encode(JPEG + b"2").decode()}]
+        refused = self.chat(s["id"], "two people meet", two)[-1]
+        self.assertIn("takes one picture", refused["error"])  # 1-pro-fast has no reference input
+        self.client.call("update_session", session=s["id"], model="2.0-mini")
+        end = self.chat(s["id"], "two people meet", two)[-1]
+        self.assertEqual(end["status"], "done", end)
+        created = self.mock_state()["created"][-1]["input"]
+        self.assertEqual(len(created["reference_images"]), 2)
+        self.assertNotIn("image", created)
+        ten = two * 5
+        self.assertIn("at most 9 reference", self.chat(s["id"], "ten", ten)[-1]["error"])
+
     def test_daily_cap_counts_spend_and_refunds_failures(self):
         s = self.session()
         self.client.call("update_session", session=s["id"], options={"resolution": "1080p", "duration": 10})  # $0.60

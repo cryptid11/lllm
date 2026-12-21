@@ -24,7 +24,7 @@ message that belongs to that request. Requests may be pipelined; replies can arr
 | `get_session`    | `session`                                                 | `{session: Session}`             |
 | `update_session` | `session`, any of `title`, `provider`, `model`, `system`, `options`, `archived` | `{session: Session}` |
 | `delete_session` | `session`                                                 | `{deleted: id}`                  |
-| `chat`           | `session`, `text`, `images?` (image sessions: `[{data: base64}]` or `[{ref: name}]`, at most one) | streamed events (below) |
+| `chat`           | `session`, `text`, `images?` (image/video sessions: a list of `{data: base64}` or `{ref: name}`) | streamed events (below) |
 | `cancel`         | `target` (a `chat` request id on this connection) or `session` (works from any connection) | `{cancelled: bool}` |
 | `approve`        | `session`, `call_id`, `decision` (`allow`, `allow_session`, `deny`), `note?` | `{ok}`        |
 | `estimate_video` | `session` (a video session)                               | `{model, resolution, duration, rate_usd, cost_usd, spent_today_usd, daily_cap_usd, allowed, resolutions}` |
@@ -126,7 +126,8 @@ configured models (each pairs a generate model with an edit model on Hugging Fac
 
 `engine: "video"` (when the relay config enables `video`): each `chat` asks Replicate's Seedance
 models for a clip of `text`, optionally starting from an attached image (`images`, as in image
-sessions). The model is the session's `model` (see `list_models` with `provider: "video"`);
+sessions; one picture is the first frame, several are sent as reference images, which only some
+models accept). The model is the session's `model` (see `list_models` with `provider: "video"`);
 `options` holds `resolution` and `duration`. Clients call `estimate_video` and show the cost before
 sending; the relay refuses (`error`) when the clip would pass `video.daily_cap_usd` for the day.
 While Replicate works the stream sends `progress` events (`{status, elapsed}`). The finished MP4 is

@@ -92,6 +92,9 @@ DEFAULT_CONFIG = {
         "models": {"qwen-image": {"generate": "Qwen/Qwen-Image", "edit": "Qwen/Qwen-Image-Edit-2511"}},
         "dir": "~/.local/share/lllm/images",
         "timeout": 300,
+        # Most pictures one edit may combine (Qwen-Image-Edit takes several, e.g. "put the cat from
+        # picture 2 on the sofa in picture 1").
+        "max_inputs": 4,
         # "huggingface", or "test" for fake images in the test suite.
         "backend": "huggingface",
     },
@@ -850,20 +853,27 @@ def _short_error(e):
     return text[:500]
 
 
-def generate_image(cfg, model, prompt, source=None):
-    """PNG bytes for `prompt`, editing `source` (image bytes) when given."""
+def generate_image(cfg, model, prompt, sources=()):
+    """PNG bytes for `prompt`, editing the `sources` (image bytes, one or several) when given."""
     if cfg.get("backend") == "test":
         if "boom" in prompt:
             raise BackendError("simulated image failure")
-        return source if source else TEST_PNG
+        if len(sources) > 1:
+            cfg.setdefault("_test_calls", []).append(len(sources))
+        return sources[0] if sources else TEST_PNG
     try:
         from huggingface_hub import InferenceClient
     except ImportError:
         raise BackendError("image generation needs huggingface_hub: pip3 install --user huggingface_hub") from None
     client = InferenceClient(provider=cfg.get("provider") or "fal-ai", timeout=cfg.get("timeout"))
     try:
-        if source:
-            image = client.image_to_image(source, prompt=prompt, model=model)
+        if len(sources) > 1:
+            # The client sends one image; extra parameters reach the provider as they are, and fal's
+            # edit models read every picture from image_urls.
+            urls = [f"data:{IMAGE_MIME[_image_ext(s)]};base64,{base64.b64encode(s).decode()}" for s in sources]
+            image = client.image_to_image(sources[0], prompt=prompt, model=model, image_urls=urls)
+        elif sources:
+            image = client.image_to_image(sources[0], prompt=prompt, model=model)
         else:
             image = client.text_to_image(prompt, model=model)
     except Exception as e:  # HTTP and provider errors from huggingface_hub
@@ -891,6 +901,12 @@ VIDEO_MODELS = {
     "2.6-flash": ("bytedance/seedance-2.6-flash", None, 0.1015, 0.2041, None),
     "2.6": ("bytedance/seedance-2.6", None, 0.2527, None, 1.22),
 }
+# Reference images each model accepts (Replicate's model schemas, Dec 2026). One picture is sent as
+# the first frame (every model); several as reference_images, which can't be mixed with a first frame.
+# 1-lite's schema lists reference images, but Replicate runs it on 1.0-pro-fast, which rejects them
+# ("task_type r2v does not support model seedance-1-0-pro-fast", tested 2026-12-21).
+VIDEO_REFERENCES = {"1-pro-fast": 0, "1-lite": 0, "2.0-mini": 9, "2.0-fast": 9, "2.0": 9,
+                    "2.5": 30, "2.6-flash": 30, "2.6": 30}
 VIDEO_NAME_RE = re.compile(r"^vid-[0-9]{1,6}\.mp4$")
 FILE_CHUNK = 1_000_000
 
@@ -2202,8 +2218,9 @@ class Engine:
         cfg = self.image_cfg
         if not isinstance(text, str) or not text.strip():
             raise RelayError("describe the image you want")
-        if not isinstance(images, list) or len(images) > 1:
-            raise RelayError("attach at most one image")
+        limit = int(cfg.get("max_inputs", 4))
+        if not isinstance(images, list) or len(images) > limit:
+            raise RelayError(f"attach at most {limit} images")
         with self.store.lock:
             session = self.store.load(sid)
             if is_generating(session):
@@ -2228,12 +2245,12 @@ class Engine:
             index = len(session["messages"]) - 1
         emit({"type": "start", "session": sid, "index": index, "model": model, "provider": "image"})
 
-        source = (self._image_dir(sid) / inputs[0]).read_bytes() if inputs else None
+        sources = [(self._image_dir(sid) / name).read_bytes() for name in inputs]
         result = {}
 
         def work():
             try:
-                result["png"] = generate_image(cfg, target, text, source)
+                result["png"] = generate_image(cfg, target, text, sources)
             except BackendError as e:
                 result["error"] = str(e)
             except Exception as e:
@@ -2356,9 +2373,17 @@ class Engine:
         cfg = self.video_cfg
         if not isinstance(text, str) or not text.strip():
             raise RelayError("describe the video you want")
-        if not isinstance(images, list) or len(images) > 1:
-            raise RelayError("attach at most one image (the first frame)")
+        if not isinstance(images, list):
+            raise RelayError("images must be a list")
         estimate = self.video_estimate(sid)
+        if len(images) > 1:
+            most = VIDEO_REFERENCES.get(estimate["model"], 0)
+            if not most:
+                capable = ", ".join(m for m, n in VIDEO_REFERENCES.items() if n)
+                raise RelayError(f"{estimate['model']} takes one picture (the first frame); for several "
+                                 f"reference pictures pick {capable}")
+            if len(images) > most:
+                raise RelayError(f"{estimate['model']} takes at most {most} reference pictures")
         if not estimate["allowed"]:
             raise RelayError(f"daily video budget reached: ${estimate['spent_today_usd']:.2f} spent today, this clip "
                              f"costs about ${estimate['cost_usd']:.2f}, cap ${estimate['daily_cap_usd']:.2f} "
@@ -2394,9 +2419,12 @@ class Engine:
 
         try:
             body = {"prompt": text, "resolution": estimate["resolution"], "duration": estimate["duration"]}
-            if inputs:
-                data = (self._image_dir(sid) / inputs[0]).read_bytes()
-                body["image"] = replicate.upload(data, inputs[0], IMAGE_MIME[inputs[0].rsplit(".", 1)[1]])
+            uploads = [replicate.upload((self._image_dir(sid) / name).read_bytes(), name,
+                                        IMAGE_MIME[name.rsplit(".", 1)[1]]) for name in inputs]
+            if len(uploads) == 1:
+                body["image"] = uploads[0]  # first frame
+            elif uploads:
+                body["reference_images"] = uploads
             prediction = replicate.create(VIDEO_MODELS[estimate["model"]][0], body)["id"]
             self._spend({"session": sid, "prediction": prediction, "model": estimate["model"],
                          "resolution": estimate["resolution"], "duration": estimate["duration"],

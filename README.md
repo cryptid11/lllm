@@ -133,7 +133,8 @@ web/services.sh                              # start both instances if not runni
 ### Images
 
 With `"image": {"enabled": true}` in `config.json` the app gets an **Images** tab: describe a
-picture to generate it, or tap **+** to attach a photo (or tap a result and **Edit**) to change it.
+picture to generate it, or tap **+** to attach photos (or tap a result and **Edit**) to change
+them; several photos are combined in one edit (up to `"max_inputs"`, default 4).
 Tap an image to view it full size or **Save** it to Pictures/lllm. Generation runs on Hugging Face
 Inference Providers with your token (`~/.cache/huggingface/token`, billed to your HF credits) and
 needs `pip3 install --user huggingface_hub` on the server. Models are configured as
@@ -141,8 +142,10 @@ needs `pip3 install --user huggingface_hub` on the server. Models are configured
 
 ### Videos
 
-With `"video": {"enabled": true}` the app gets a **Videos** tab: describe a clip, optionally with a
-first frame (**+**), and it is made by ByteDance's Seedance models on [Replicate](https://replicate.com).
+With `"video": {"enabled": true}` the app gets a **Videos** tab: describe a clip, optionally with
+pictures (**+**), and it is made by ByteDance's Seedance models on [Replicate](https://replicate.com).
+One picture is the first frame; several are reference pictures (characters, style, places), which
+needs a 2.x model (`2.0-mini` is the cheapest: up to 9 pictures; 2.5/2.6 take up to 30).
 Every clip costs money, so the app shows its price before sending, the default is the cheapest
 model (`1-pro-fast` at 480p, about $0.075 for 5 seconds), and the relay enforces
 `"daily_cap_usd"` (default $2). Tap the `480p · 5s · ~$0.07` line under the prompt to change

@@ -75,8 +75,9 @@ data class UiState(
     val engines: List<String> = emptyList(),
     /** The engine chosen at the top of the session list; null when there is no choice. */
     val engineTab: String? = null,
-    /** Image sessions: the picture the next message edits (video sessions: the first frame). */
-    val attachment: ImageInput? = null,
+    /** Image and video sessions: pictures for the next message (to edit or combine; for a video the
+     *  first frame, or with several, reference pictures). */
+    val attachments: List<ImageInput> = emptyList(),
     /** Video sessions: cost of the next clip and today's budget. */
     val videoEstimate: VideoEstimate? = null,
     /** Video sessions: a prompt waiting for the user to accept its cost. */
@@ -293,7 +294,7 @@ class AppController(private val app: Application) {
     fun openSession(id: String) {
         _state.update {
             it.copy(screen = Screen.Chat, session = null, messages = emptyList(), generatingSince = null,
-                    pendingApproval = null, pendingForm = null, liveOutput = emptyMap(), attachment = null)
+                    pendingApproval = null, pendingForm = null, liveOutput = emptyMap(), attachments = emptyList())
         }
         reloadSession(id)
     }
@@ -302,7 +303,7 @@ class AppController(private val app: Application) {
         val detail = SessionDetail.from(c.call("new_session", s.engineTab?.let { mapOf("engine" to it) } ?: emptyMap()))
         _state.update {
             it.copy(screen = Screen.Chat, session = detail, messages = emptyList(), generatingSince = null,
-                    attachment = null)
+                    attachments = emptyList())
         }
         if (detail.engine == "video") refreshVideoEstimate()
     }
@@ -340,20 +341,26 @@ class AppController(private val app: Application) {
         notice(if (saved) "Saved to Pictures/lllm" else "Saving needs Android 10 or newer")
     }
 
-    fun attachPhoto(uri: Uri) = scope.launch {
-        try {
-            val jpeg = withContext(Dispatchers.IO) { Images.shrinkForUpload(app.contentResolver, uri) }
-            _state.update { it.copy(attachment = ImageInput(jpeg = jpeg)) }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            notice("Cannot use that image: ${e.message}")
+    fun attachPhotos(uris: List<Uri>) = scope.launch {
+        for (uri in uris) {
+            try {
+                val jpeg = withContext(Dispatchers.IO) { Images.shrinkForUpload(app.contentResolver, uri) }
+                _state.update { it.copy(attachments = it.attachments + ImageInput(jpeg = jpeg)) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                notice("Cannot use that image: ${e.message}")
+            }
         }
     }
 
-    /** Edit an image already in the session with the next message. */
-    fun attachImage(name: String) = _state.update { it.copy(attachment = ImageInput(ref = name)) }
+    /** Use an image already in the session in the next message. */
+    fun attachImage(name: String) = _state.update {
+        if (it.attachments.any { a -> a.ref == name }) it else it.copy(attachments = it.attachments + ImageInput(ref = name))
+    }
 
-    fun clearAttachment() = _state.update { it.copy(attachment = null) }
+    fun removeAttachment(index: Int) = _state.update {
+        it.copy(attachments = it.attachments.filterIndexed { i, _ -> i != index })
+    }
 
     // ------------------------------------------------------------------ video
 
@@ -380,8 +387,8 @@ class AppController(private val app: Application) {
     fun confirmVideo(): Boolean {
         val text = s.videoPrompt ?: return false
         val session = s.session ?: return false
-        val images = listOfNotNull(s.attachment)
-        _state.update { it.copy(videoPrompt = null, attachment = null) }
+        val images = s.attachments
+        _state.update { it.copy(videoPrompt = null, attachments = emptyList()) }
         send(session.id, text, images)
         return true
     }
@@ -543,8 +550,8 @@ class AppController(private val app: Application) {
             requestVideo(session.id, t)
             return false // the prompt stays until the cost is accepted
         }
-        val images = listOfNotNull(s.attachment)
-        _state.update { it.copy(attachment = null) }
+        val images = s.attachments
+        _state.update { it.copy(attachments = emptyList()) }
         send(session.id, t, images)
         return true
     }

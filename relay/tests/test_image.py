@@ -74,12 +74,24 @@ class ImageEngineTest(unittest.TestCase):
         self.assertEqual(saved["messages"][-1]["images"], ["img-4.jpg"])  # name from the edited bytes
         self.assertEqual(saved["title"], "a red fox")
 
+    def test_several_pictures_in_one_edit(self):
+        s = self.session()
+        self.chat(s["id"], "a cat")
+        two = [{"ref": "img-1.png"}, {"data": base64.b64encode(JPEG).decode()}]
+        end = self.chat(s["id"], "put the cat from picture 1 into picture 2", two)
+        self.assertEqual(end["status"], "done")
+        saved = self.client.call("get_session", session=s["id"])["data"]["session"]
+        self.assertEqual(saved["messages"][-2]["images"], ["img-1.png", "img-2.jpg"])
+        too_many = [{"ref": "img-1.png"}] * 5
+        rid = self.client.send("chat", session=s["id"], text="x", images=too_many)
+        self.assertIn("at most 4 images", self.client.events_until_end(rid)[-1]["error"])
+
     def test_errors(self):
         s = self.session()
         end = self.chat(s["id"], "boom please")
         self.assertEqual((end["status"], end["error"]), ("error", "simulated image failure"))
         self.assertNotIn("images", end["message"])
-        rid = self.client.send("chat", session=s["id"], text="x", images=[{"ref": "img-9.png"}])
+        rid = self.client.send("chat", session=s["id"], text="x", images=[{"ref": "img-9.png"}])  # noqa: E501
         self.assertIn("no such image", self.client.events_until_end(rid)[-1]["error"])
         rid = self.client.send("chat", session=s["id"], text="x", images=[{"data": base64.b64encode(b"GIF89a").decode()}])
         self.assertIn("PNG, JPEG or WebP", self.client.events_until_end(rid)[-1]["error"])

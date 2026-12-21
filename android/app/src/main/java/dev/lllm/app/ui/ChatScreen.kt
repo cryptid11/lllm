@@ -5,6 +5,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -103,8 +104,8 @@ fun ChatScreen(state: UiState, vm: AppController) {
     var viewing by remember { mutableStateOf<String?>(null) }
     var playing by remember { mutableStateOf<String?>(null) }
     var videoSettings by remember { mutableStateOf(false) }
-    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let(vm::attachPhoto)
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(9)) { uris ->
+        if (uris.isNotEmpty()) vm.attachPhotos(uris)
     }
     val listState = rememberLazyListState()
     var follow by remember { mutableStateOf(true) }
@@ -934,23 +935,44 @@ private fun PromptBar(
                 }
             }
         }
-        val attachment = state.attachment
+        val attachments = state.attachments
         val session = state.session
-        if (mediaSession && attachment != null && session != null) {
-            Row(Modifier.padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                val preview = Modifier.height(64.dp).clip(RoundedCornerShape(6.dp))
-                val ref = attachment.ref
-                val jpeg = attachment.jpeg
-                if (ref != null) {
-                    RemoteImage(session.id, ref, vm, preview)
-                } else if (jpeg != null) {
-                    val bitmap = remember(jpeg) { Images.decode(jpeg, 256) }
-                    bitmap?.let { Image(it.asImageBitmap(), contentDescription = "attachment", modifier = preview) }
-                }
-                Text(if (videoSession) "  first frame" else "  edit this image", color = Palette.Dim, fontSize = 12.sp,
-                     modifier = Modifier.weight(1f))
-                IconButton(onClick = { vm.clearAttachment() }) {
-                    Icon(Icons.Default.Close, contentDescription = "Remove image", tint = Palette.Dim)
+        if (mediaSession && attachments.isNotEmpty() && session != null) {
+            val n = attachments.size
+            Text(
+                when {
+                    videoSession && n == 1 -> "first frame"
+                    videoSession -> "$n reference pictures"
+                    n == 1 -> "edit this image"
+                    else -> "combine $n images"
+                },
+                color = Palette.Dim, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+            )
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                attachments.forEachIndexed { index, attachment ->
+                    Box {
+                        val preview = Modifier.height(64.dp).clip(RoundedCornerShape(6.dp))
+                        val ref = attachment.ref
+                        val jpeg = attachment.jpeg
+                        if (ref != null) {
+                            RemoteImage(session.id, ref, vm, preview)
+                        } else if (jpeg != null) {
+                            val bitmap = remember(jpeg) { Images.decode(jpeg, 256) }
+                            bitmap?.let { Image(it.asImageBitmap(), contentDescription = "attachment", modifier = preview) }
+                        }
+                        Text(
+                            "✕",
+                            Modifier
+                                .align(Alignment.TopEnd)
+                                .background(Palette.Bg.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                .clickable { vm.removeAttachment(index) }
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                            color = Palette.Text, fontSize = 13.sp,
+                        )
+                    }
                 }
             }
         }
@@ -967,9 +989,9 @@ private fun PromptBar(
                     Text(
                         when {
                             !state.connected -> "Not connected"
-                            imageSession && state.attachment != null -> "How should it change?"
+                            imageSession && state.attachments.isNotEmpty() -> "How should it change?"
                             imageSession -> "Describe an image…"
-                            videoSession && state.attachment != null -> "What happens next?"
+                            videoSession && state.attachments.isNotEmpty() -> "What happens next?"
                             videoSession -> "Describe a video…"
                             else -> "Message ${state.session?.model ?: ""}…"
                         },

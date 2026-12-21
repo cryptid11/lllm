@@ -90,9 +90,12 @@ textarea { flex: 1; background: none; border: 0; outline: none; resize: none; pa
 .meta .grow { flex: 1; min-width: 0; display: flex; gap: 6px; overflow: hidden; white-space: nowrap; }
 .meta button { background: none; border: 0; padding: 3px 0; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .meta .acc { color: var(--accent); } .meta .red { color: var(--error); }
-.attachment { display: flex; align-items: center; gap: 8px; padding-bottom: 6px; color: var(--dim); font-size: 12px; }
-.attachment img { height: 56px; border-radius: 6px; }
-.attachment button { margin-left: auto; background: none; border: 0; color: var(--dim); font-size: 16px; }
+.attachment { padding-bottom: 6px; color: var(--dim); font-size: 12px; }
+.thumbs { display: flex; gap: 6px; overflow-x: auto; padding-top: 4px; }
+.thumb { position: relative; flex: none; }
+.thumb img { height: 56px; border-radius: 6px; display: block; }
+.thumb button { position: absolute; top: 2px; right: 2px; background: #141413b0; border: 0; border-radius: 10px;
+  color: var(--text); font-size: 12px; padding: 0 5px; }
 
 .card { border: 1px solid var(--accent); border-radius: 8px; padding: 12px; margin-bottom: 6px; display: flex; flex-direction: column; gap: 8px; }
 .card .h { color: var(--accent); font-weight: bold; word-break: break-word; }

@@ -49,7 +49,7 @@
   const S = {
     info: null, tab: null, showArchived: false, sessions: [], session: null, messages: [],
     generatingSince: null, ours: false, seq: 0, pendingApproval: null, pendingForm: null,
-    live: {}, attachment: null, estimate: null, videoStatus: null, pollTimer: null,
+    live: {}, attachments: [], estimate: null, videoStatus: null, pollTimer: null,
   };
   try { S.tab = localStorage.getItem("lllm_tab"); } catch (_) {}
 
@@ -223,7 +223,7 @@
     $("chat").hidden = false;
     $("footer").hidden = false;
     $("archived").hidden = true;
-    Object.assign(S, { pendingApproval: null, pendingForm: null, live: {}, attachment: null, estimate: null, videoStatus: null });
+    Object.assign(S, { pendingApproval: null, pendingForm: null, live: {}, attachments: [], estimate: null, videoStatus: null });
     $("chat").replaceChildren(el("div", "empty", "Loading…"));
     await reload(id);
   }
@@ -386,18 +386,28 @@
     const media = d.engine === "image" || d.engine === "video";
     $("attach").hidden = !media;
     const att = $("attachment");
-    att.hidden = !(media && S.attachment);
-    if (S.attachment) {
-      const img = el("img");
-      if (S.attachment.ref) blobUrl(imagePath(d.id, S.attachment.ref)).then((u) => { img.src = u; });
-      else img.src = S.attachment.preview;
-      const x = el("button", "", "✕");
-      x.onclick = () => { S.attachment = null; renderFooter(); };
-      att.replaceChildren(img, d.engine === "video" ? "first frame" : "edit this image", x);
+    const n = S.attachments.length;
+    att.hidden = !(media && n);
+    if (n) {
+      const label = d.engine === "video" ? (n === 1 ? "first frame" : `${n} reference pictures`)
+        : (n === 1 ? "edit this image" : `combine ${n} images`);
+      const items = S.attachments.map((a, i) => {
+        const box = el("span", "thumb");
+        const img = el("img");
+        if (a.ref) blobUrl(imagePath(d.id, a.ref)).then((u) => { img.src = u; });
+        else img.src = a.preview;
+        const x = el("button", "", "✕");
+        x.title = "Remove";
+        x.onclick = () => { S.attachments.splice(i, 1); renderFooter(); };
+        box.append(img, x);
+        return box;
+      });
+      att.replaceChildren(el("div", "hint", label), el("div", "thumbs"));
+      att.lastChild.append(...items);
     }
     const input = $("input");
-    input.placeholder = d.engine === "image" ? (S.attachment ? "How should it change?" : "Describe an image…")
-      : d.engine === "video" ? (S.attachment ? "What happens next?" : "Describe a video…") : `Message ${d.model}…`;
+    input.placeholder = d.engine === "image" ? (n ? "How should it change?" : "Describe an image…")
+      : d.engine === "video" ? (n ? "What happens next?" : "Describe a video…") : `Message ${d.model}…`;
     const send = $("send");
     send.textContent = S.generatingSince ? "■" : "➤";
     send.classList.toggle("stop", !!S.generatingSince);
@@ -559,8 +569,8 @@
         e.allowed ? [["Cancel", false, "o"], [`Generate · ${money(e.cost_usd)}`, true, ""]] : [["Close", false, "o"]]);
       if (!ok) return;
     }
-    const images = S.attachment ? [S.attachment.ref ? { ref: S.attachment.ref } : { data: S.attachment.data }] : [];
-    S.attachment = null;
+    const images = S.attachments.map((a) => (a.ref ? { ref: a.ref } : { data: a.data }));
+    S.attachments = [];
     $("input").value = "";
     autosize();
     stopPolling();
@@ -742,7 +752,11 @@
     box.append(img);
     modal(name, box, [
       ["Save", () => { saveBlob(imagePath(sid, name), `lllm-${sid}-${name}`); return false; }, ""],
-      ["Edit", () => { S.attachment = { ref: name }; renderFooter(); return false; }, "o"],
+      ["Use in next message", () => {
+        if (!S.attachments.some((a) => a.ref === name)) S.attachments.push({ ref: name });
+        renderFooter();
+        return false;
+      }, "o"],
       ["Close", false, "o"],
     ], true);
   }
@@ -790,11 +804,12 @@
   }
   $("attach").onclick = () => $("file").click();
   $("file").onchange = guard(async () => {
-    const f = $("file").files[0];
+    const files = [...$("file").files];
     $("file").value = "";
-    if (!f) return;
-    S.attachment = await shrink(f);
-    renderFooter();
+    for (const f of files) {
+      S.attachments.push(await shrink(f));
+      renderFooter();
+    }
   });
 
   // ---------------------------------------------------------------- wiring
