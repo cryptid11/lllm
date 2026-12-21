@@ -29,7 +29,7 @@ button { cursor: pointer; }
 .textbtn { background: none; border: 0; color: var(--accent); padding: 6px 8px; }
 
 .tabs { display: flex; margin: 0 12px 6px; padding: 3px; background: var(--surface); border-radius: 8px; }
-.tabs button { flex: 1; background: none; border: 0; padding: 8px 4px; border-radius: 6px; color: var(--dim); }
+.tabs button { flex: 1 1 auto; background: none; border: 0; padding: 8px 4px; border-radius: 6px; color: var(--dim); }
 .tabs button.on { background: var(--accent); color: var(--bg); }
 
 .list { flex: 1; overflow-y: auto; padding-bottom: 90px; }

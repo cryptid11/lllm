@@ -45,6 +45,8 @@ class WebTest(unittest.TestCase):
             "default_provider": "local",
             "sessions_dir": str(root / "sessions"),
             "agent": {"workdir": str(root)},
+            "videomaker": {"enabled": True, "dir": str(root), "tmux": "lllm-no-such-session"},
+            "web_guest": {"engines": ["builtin", "image", "videomaker"]},  # even if someone lists it
         }
         (root / "config.json").write_text(json.dumps(cfg))
         cls.tokens = {"rod": "a" * 64, "alice": "b" * 64, "bob": "c" * 64}
@@ -135,6 +137,17 @@ class WebTest(unittest.TestCase):
         self.assertEqual(self.rpc(self.guest, "alice", "list_dirs", path="/")[1]["error"], "not available")
         for engine in ("opencode", "pi", "video"):
             self.assertIn("not available", self.rpc(self.guest, "alice", "new_session", engine=engine)[1]["error"])
+
+    def test_guests_never_reach_videomaker(self):
+        self.assertIn("videomaker", self.rpc(self.personal, "rod", "info")[1]["data"]["engines"])
+        self.assertEqual(self.rpc(self.personal, "rod", "get_session", session="videomaker")[1]["data"]["session"]["state"], "offline")
+        self.assertNotIn("videomaker", self.rpc(self.guest, "alice", "info")[1]["data"]["engines"])
+        for op, extra in (("get_session", {}), ("send_message", {"text": "hi"}), ("cancel", {}), ("delete_session", {})):
+            status, body = self.rpc(self.guest, "alice", op, session="videomaker", **extra)
+            self.assertEqual((status, body["error"]), (400, "no such session"), op)
+        self.assertIn("not available", self.rpc(self.guest, "alice", "new_session", engine="videomaker")[1]["error"])
+        for path in ("video?name=x", "image?image=x", "events?since=0"):
+            self.assertEqual(self.call(self.guest, "alice", f"/api/{path}&session=videomaker")[1]["error"], "no such session")
 
     def test_guest_chat_streams_without_tools(self):
         s = self.rpc(self.guest, "alice", "new_session")[1]["data"]["session"]

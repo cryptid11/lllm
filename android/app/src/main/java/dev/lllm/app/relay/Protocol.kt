@@ -296,8 +296,15 @@ data class SessionDetail(
     /** "opencode", "pi" or "builtin": which agent runs this session on the server. */
     val engine: String = "builtin",
     val pendingForm: PendingForm? = null,
+    /** Videomaker: what the session on the server is doing, in words. */
+    val note: String = "",
+    /** Videomaker: sent back as `known`, so an unchanged conversation is not sent again. */
+    val version: String? = null,
 ) {
     companion object {
+        /** The one Videomaker conversation; also the name of its engine. */
+        const val VIDEOMAKER = "videomaker"
+
         fun from(data: JSONObject): SessionDetail {
             val s = data.getJSONObject("session")
             return SessionDetail(
@@ -311,6 +318,8 @@ data class SessionDetail(
                 permissionMode = s.str("permission_mode") ?: "auto-read",
                 cwd = s.str("cwd") ?: "",
                 engine = s.str("engine") ?: "builtin",
+                note = s.str("note") ?: "",
+                version = s.str("version"),
                 pendingApproval = s.optJSONObject("pending_approval")?.let {
                     PendingApproval(
                         s.getString("id"), it.optString("call_id"), it.optString("name"),

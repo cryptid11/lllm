@@ -97,6 +97,10 @@ class CoreTest {
         assertEquals(false, several.picturesOk)
         assertEquals("2.0-mini", several.alternative?.model)
         assertNull(several.audio)
+        val maker = dev.lllm.app.relay.SessionDetail.from(JSONObject(
+            """{"session": {"id": "videomaker", "engine": "videomaker", "note": "ready", "version": "a:1"}}"""))
+        assertEquals("ready", maker.note)
+        assertEquals("a:1", maker.version)
         assertEquals(false, dev.lllm.app.relay.VideoEstimate.from(JSONObject("""{"audio": false}""")).audio)
         val m = ChatMessage.from(JSONObject("""{"role": "assistant", "content": "", "videos": ["vid-1.mp4"]}"""))
         assertEquals(listOf("vid-1.mp4"), m.videos)

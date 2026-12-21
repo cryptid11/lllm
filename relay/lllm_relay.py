@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import datetime
 import fnmatch
 import getpass
 import http.client
@@ -97,6 +98,16 @@ DEFAULT_CONFIG = {
         "max_inputs": 4,
         # "huggingface", or "test" for fake images in the test suite.
         "backend": "huggingface",
+    },
+    # The Videomaker tab: a Claude Code session running in tmux on this machine, in `dir`. What you
+    # type is pasted into its terminal; replies are read from its transcript. It spends on its own,
+    # outside video.daily_cap_usd. Never offered to guests: that session can run commands here.
+    "videomaker": {
+        "enabled": False,
+        "dir": "~/testtemp/videomaker2",
+        "tmux": "claude-videomaker2",
+        "tmux_command": ["tmux"],
+        "projects_dir": "~/.claude/projects",
     },
     # Video sessions: Seedance (ByteDance) on Replicate. Every clip costs money: see daily_cap_usd.
     "video": {
@@ -1700,6 +1711,289 @@ class OpenCode:
         return message
 
 
+# --------------------------------------------------------------------------- Videomaker (a Claude session)
+
+VIDEOMAKER_ID = "videomaker"
+CLAUDE_MEDIA = {"mp4": "video/mp4", "mov": "video/quicktime", "png": "image/png", "jpg": "image/jpeg",
+                "jpeg": "image/jpeg", "webp": "image/webp"}
+_SGR_RE = re.compile(r"\x1b\[[0-9;:]*[A-Za-z]")
+_DIM_RE = re.compile(r"\x1b\[2m.*?(?=\x1b\[0?m|\x1b\[22m|$)")  # dim text at the prompt is only a suggestion
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_KEY_RE = re.compile(r"\b(?:r8_|hf_|sk-|ghp_|github_pat_)[A-Za-z0-9_-]{16,}")
+_PICTURES_RE = re.compile(r"\n*\[Pictures attached, saved as files:\n(.*?)\]\s*$", re.S)
+_IMAGE_PATH_RE = re.compile(r"[\w~./-]+\.(?:png|jpe?g|webp)\b", re.I)
+_NOT_TYPED_RE = re.compile(r"\s*<(?:command-|local-command|task-notification|system-reminder|bash-)")
+
+
+def _block_text(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text") or "" for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+
+
+class ClaudeSession:
+    """One Claude Code session in tmux: paste into its terminal, read its transcript (JSON lines)."""
+
+    STATES = {"idle": "ready", "busy": "working", "offline": "not running on the server",
+              "draft": "has unsent text in its terminal", "blocked": "waiting at a dialog in its terminal"}
+    KEEP = 80  # messages sent to clients
+
+    def __init__(self, cfg):
+        self.dir = Path(cfg["dir"]).expanduser().resolve()
+        self.name = cfg["tmux"]
+        self.command = list(cfg.get("tmux_command") or ["tmux"])
+        self.transcripts = Path(cfg["projects_dir"]).expanduser() / re.sub(r"[^A-Za-z0-9]", "-", str(self.dir))
+        self.lock, self.send_lock = threading.RLock(), threading.Lock()
+        self._reset(None)
+
+    def _tmux(self, *args):
+        try:
+            # -u: over SSH there may be no UTF-8 locale, and tmux would replace the prompt sign.
+            return subprocess.run([self.command[0], "-u", *self.command[1:], *args], capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise BackendError(f"tmux: {e}") from None
+
+    # -- screen
+
+    def state(self):
+        """idle | busy | draft | blocked | offline, from what the terminal shows."""
+        try:
+            r = self._tmux("capture-pane", "-e", "-p", "-t", f"={self.name}:")
+        except BackendError:
+            return "offline"
+        if r.returncode:
+            return "offline"
+        raw = r.stdout.decode("utf-8", "replace").rstrip().splitlines()
+        plain = [_SGR_RE.sub("", line) for line in raw]
+        if any("esc to interrupt" in line.lower() for line in plain[-12:]):
+            return "busy"
+        at = next((i for i in range(len(plain) - 1, -1, -1) if plain[i].lstrip().startswith("❯")), None)
+        if at is None:
+            return "blocked"
+        rest = _SGR_RE.sub("", _DIM_RE.sub("", raw[at][raw[at].index("❯") + 1:])).replace("\xa0", " ").strip()
+        below = plain[at + 1].strip() if at + 1 < len(plain) else ""
+        if re.match(r"\d+\.\s", rest):
+            return "blocked"  # a menu: its cursor is the same sign
+        return "draft" if rest or (below and set(below) != {"─"}) else "idle"
+
+    # -- transcript
+
+    def _reset(self, path):
+        self.path, self.offset, self.messages, self.replies = path, 0, [], {}
+
+    def _read(self):
+        try:
+            newest = max(self.transcripts.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, default=None)
+            if newest is None:
+                return self._reset(None)
+            if newest != self.path or newest.stat().st_size < self.offset:
+                self._reset(newest)
+            with open(newest, "rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError as e:
+            raise BackendError(f"cannot read the transcript: {e.strerror}") from None
+        data = data[:data.rfind(b"\n") + 1]  # the last line may still be being written
+        self.offset += len(data)
+        for line in data.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and not entry.get("isSidechain"):
+                self._feed(entry)
+
+    def _feed(self, e):
+        kind, msg = e.get("type"), e.get("message")
+        if kind not in ("user", "assistant") or not isinstance(msg, dict):
+            return
+        try:
+            ts = datetime.datetime.fromisoformat(str(e.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            ts = 0.0
+        content = msg.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        clean = lambda text, limit: _KEY_RE.sub("[key hidden]", truncate(text, limit))  # noqa: E731
+        if kind == "assistant":
+            m = self.replies.get(msg.get("id"))
+            if m is None:
+                m = {"role": "assistant", "content": "", "ts": ts}
+                self.replies[msg.get("id")] = m
+                self.messages.append(m)
+            for b in blocks:
+                if b.get("type") == "text" and (b.get("text") or "").strip():
+                    m["content"] = (m["content"] + "\n\n" + clean(b["text"], 20000)).strip()
+                elif b.get("type") in ("tool_use", "server_tool_use"):
+                    args = {("path" if k == "file_path" else k): clean(v, 300)
+                            for k, v in (b.get("input") or {}).items() if isinstance(v, str)}
+                    m.setdefault("tool_calls", []).append(
+                        {"id": b.get("id"), "function": {"name": str(b.get("name") or "tool").lower()
+                                                         if b.get("name") in ("Bash", "Read", "Write", "Edit", "Grep", "Glob")
+                                                         else str(b.get("name") or "tool"), "arguments": json.dumps(args)}})
+            return
+        results = [b for b in blocks if b.get("type") == "tool_result"]
+        for b in results:
+            self.messages.append({"role": "tool", "tool_call_id": b.get("tool_use_id"), "ts": ts, "approval": "auto",
+                                  "content": clean(_block_text(b.get("content")), 1500), "ok": not b.get("is_error")})
+        text = _block_text(content)
+        if results or not text.strip():
+            return
+        origin = e.get("origin") if isinstance(e.get("origin"), dict) else {}
+        if origin.get("kind") == "peer":  # another Claude session wrote to it, e.g. the YouTube helper
+            body = origin.get("body") if isinstance(origin.get("body"), str) else text
+            cid = f"peer-{e.get('uuid')}"
+            self.messages += [
+                {"role": "assistant", "content": "", "ts": ts, "tool_calls": [
+                    {"id": cid, "function": {"name": "Message", "arguments": json.dumps({"from": f"from {origin.get('name') or 'another session'}"})}}]},
+                {"role": "tool", "tool_call_id": cid, "ts": ts, "approval": "auto", "ok": True,
+                 "content": clean(body.split("\n<artifact-content-authored-by-others/>")[0].strip(), 1500)}]
+            return
+        if text.startswith("[Request interrupted by user"):
+            last = next((m for m in reversed(self.messages) if m["role"] == "assistant"), None)
+            if last:
+                last["status"] = "cancelled"
+            return
+        if (e.get("isMeta") or e.get("isCompactSummary") or e.get("isVisibleInTranscriptOnly")
+                or origin.get("kind") not in (None, "human") or _NOT_TYPED_RE.match(text)):
+            return
+        m = {"role": "user", "content": clean(text, 20000), "ts": ts}
+        attached = _PICTURES_RE.search(text)
+        if attached:
+            m["content"] = clean(text[:attached.start()], 20000)
+            m["paths"] = attached.group(1).split("\n")
+        self.messages.append(m)
+
+    # -- files
+
+    def media(self):
+        """{name for clients: path} of the pictures and clips in its folder; nothing else is ever served.
+
+        The name holds the file's time, so a remade clip is a new name and no client shows a stale copy."""
+        found = {}
+        for root, dirs, files in os.walk(self.dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in files:
+                path = Path(root) / name
+                if name.startswith(".") or path.suffix[1:].lower() not in CLAUDE_MEDIA or path.is_symlink():
+                    continue
+                try:
+                    mtime = int(path.stat().st_mtime)
+                except OSError:
+                    continue
+                found[f"{mtime}~{str(path.relative_to(self.dir)).replace(os.sep, '~')}"] = path
+        return found
+
+    def file(self, name):
+        path = self.media().get(name) if isinstance(name, str) else None
+        if path is None:
+            raise RelayError(f"no such file: {name}")
+        return path
+
+    def mime(self, path):
+        return CLAUDE_MEDIA[path.suffix[1:].lower()]
+
+    # -- what clients see
+
+    def get(self, known=None):
+        with self.lock:
+            self._read()
+            state, media = self.state(), self.media()
+            saved = sum(int(name.split("~", 1)[0]) < time.time() - 4 for name in media)  # done being written
+            version = f"{self.path.stem[:8] if self.path else ''}:{self.offset}:{state}:{saved}:{max(media, default='')}"
+            if known is not None and known == version:
+                return {"id": VIDEOMAKER_ID, "engine": "videomaker", "unchanged": True}
+            by_path = {str(path): name for name, path in media.items()}
+            messages = []
+            for m in self.messages:
+                m = dict(m)
+                paths = m.pop("paths", None)
+                if m["role"] == "assistant":
+                    paths = [os.path.normpath(self.dir / os.path.expanduser(p)) for p in _IMAGE_PATH_RE.findall(m["content"])]
+                images = list(dict.fromkeys(by_path[p] for p in paths or [] if p in by_path))
+                if images:
+                    m["images"] = images[:9]
+                messages.append(m)
+            self._add_clips(messages, media)
+            return {"id": VIDEOMAKER_ID, "title": "Videomaker", "engine": "videomaker", "provider": "claude",
+                    "model": self.dir.name, "agent": False, "messages": messages[-self.KEEP:],
+                    "generating": state == "busy", "state": state, "note": self.STATES[state], "version": version}
+
+    @staticmethod
+    def _add_clips(messages, media):
+        """Each clip goes under the first reply written after it was saved."""
+        replies = [m for m in messages if m["role"] == "assistant" and m["content"]]
+        if not replies:
+            return
+        for name, path in sorted(media.items()):
+            if not CLAUDE_MEDIA[path.suffix[1:].lower()].startswith("video/"):
+                continue
+            try:
+                made = path.stat().st_mtime
+            except OSError:
+                continue
+            if messages[0]["ts"] <= made < time.time() - 3:
+                reply = next((m for m in replies if m["ts"] >= made), replies[-1])
+                reply.setdefault("videos", []).append(name)
+
+    def send(self, text, images=()):
+        if not isinstance(text, str) or not text.strip():
+            raise RelayError("empty message")
+        text = _CONTROL_RE.sub("", text.replace("\r\n", "\n")).strip()
+        if text[:1] in ("/", "!"):  # would run a Claude Code or shell command instead of being a message
+            raise RelayError("messages to Videomaker cannot start with / or !")
+        if not isinstance(images, list) or len(images) > 9:
+            raise RelayError("attach at most 9 pictures")
+        if not self.send_lock.acquire(blocking=False):
+            raise RelayError("another message is being sent")
+        try:
+            state = self.state()
+            if state != "idle":
+                raise RelayError(f"{self.name} is not ready: {self.STATES[state]}")
+            with self.lock:
+                self._read()
+                path, before = self.path, sum(m["role"] == "user" for m in self.messages)
+            files = [self._save_picture(item, i) for i, item in enumerate(images, 1)]
+            if files:
+                text += "\n\n[Pictures attached, saved as files:\n" + "\n".join(map(str, files)) + "]"
+            buffer = f"lllm-{os.getpid()}"
+            for args in (("set-buffer", "-b", buffer, "--", text),
+                         ("paste-buffer", "-p", "-d", "-b", buffer, "-t", f"={self.name}:"),  # -p: newlines don't submit
+                         ("send-keys", "-t", f"={self.name}:", "Enter")):
+                if args[0] == "send-keys":
+                    time.sleep(0.5)  # let the terminal take in the paste first
+                if self._tmux(*args).returncode:
+                    raise BackendError(f"tmux {args[0]} failed")
+            for _ in range(40):
+                time.sleep(0.25)
+                with self.lock:
+                    self._read()
+                    if self.path != path or sum(m["role"] == "user" for m in self.messages) > before:
+                        return self.get()
+            raise BackendError(f"sent, but {self.name} did not react: look at its terminal before sending again")
+        finally:
+            self.send_lock.release()
+
+    def _save_picture(self, item, number):
+        if isinstance(item, dict) and isinstance(item.get("ref"), str):
+            return self.file(item["ref"])
+        try:
+            data = base64.b64decode(item["data"], validate=True)
+        except (TypeError, KeyError, ValueError):
+            raise RelayError("an attachment must be {data: base64} or {ref: image name}") from None
+        if len(data) > MAX_IMAGE_UPLOAD:
+            raise RelayError("attachment is too large (max 15 MB)")
+        folder = self.dir / "inbox"
+        folder.mkdir(exist_ok=True)
+        path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}-{number}.{_image_ext(data)}"
+        path.write_bytes(data)
+        return path
+
+    def interrupt(self):
+        if self.state() != "busy":
+            return False
+        return self._tmux("send-keys", "-t", f"={self.name}:", "Escape").returncode == 0
+
+
 # --------------------------------------------------------------------------- engine
 
 
@@ -1718,6 +2012,8 @@ class Engine:
         if not self.providers:
             raise RelayError("no providers configured")
         self._opencode = None
+        videomaker = {**DEFAULT_CONFIG["videomaker"], **(cfg.get("videomaker") or {})}
+        self.videomaker = ClaudeSession(videomaker) if videomaker.get("enabled") else None
 
     @property
     def uses_opencode(self):
@@ -1738,7 +2034,8 @@ class Engine:
         """Engines new sessions can use; the app offers a choice when there are several."""
         engines = ["opencode", self.local_engine] if self.uses_opencode else [self.cfg.get("engine") or "builtin"]
         return (engines + (["image"] if self.image_cfg.get("enabled") else [])
-                + (["video"] if self.video_cfg.get("enabled") else []))
+                + (["video"] if self.video_cfg.get("enabled") else [])
+                + (["videomaker"] if self.videomaker else []))
 
     @property
     def video_cfg(self):
@@ -1759,9 +2056,11 @@ class Engine:
             result["sessions"].sort(key=lambda s: s.get("updated") or 0, reverse=True)
         return result
 
-    def get_session(self, sid):
+    def get_session(self, sid, known=None):
         if is_opencode_id(sid):
             return self.opencode.get_session(sid)
+        if sid == VIDEOMAKER_ID and self.videomaker:
+            return self.videomaker.get(known)
         session = self.store.load(sid)
         session["generating"] = is_generating(session)
         return session
@@ -1824,6 +2123,8 @@ class Engine:
                     engine=None):
         if engine is not None and engine not in self.engines:
             raise RelayError(f"engine must be one of {', '.join(self.engines)}")
+        if engine == "videomaker":
+            return self.videomaker.get()  # there is only one
         if engine == "image":
             return self._new_image_session(title, model)
         if engine == "video":
@@ -2173,6 +2474,8 @@ class Engine:
         """Ask whichever process is generating in this session to stop. Returns False if idle."""
         if is_opencode_id(sid):
             return self.opencode.request_cancel(sid)
+        if sid == VIDEOMAKER_ID and self.videomaker:
+            return self.videomaker.interrupt()
         with self.store.lock:
             session = self.store.load(sid)
             if not is_generating(session):
@@ -2228,7 +2531,16 @@ class Engine:
         (self._image_dir(sid) / name).write_bytes(data)
         return name
 
+    def send_message(self, sid, text, images=None):
+        if sid != VIDEOMAKER_ID or not self.videomaker:
+            raise RelayError("no such session")
+        return self.videomaker.send(text, images or [])
+
     def get_image(self, sid, name):
+        if sid == VIDEOMAKER_ID and self.videomaker:
+            path = self.videomaker.file(name)
+            return {"image": name, "mime": self.videomaker.mime(path),
+                    "data": base64.b64encode(path.read_bytes()).decode()}
         if not isinstance(name, str) or not IMAGE_NAME_RE.match(name):
             raise RelayError(f"invalid image name: {name!r}")
         try:
@@ -2404,11 +2716,16 @@ class Engine:
                 "spent_today_usd": spent, "daily_cap_usd": cap, "allowed": spent + cost <= cap + 1e-9,
                 "resolutions": offered}
 
-    def get_file(self, sid, name, offset=0):
-        """A chunk of a session's video, for clients that download it piece by piece."""
+    def video_path(self, sid, name):
+        if sid == VIDEOMAKER_ID and self.videomaker:
+            return self.videomaker.file(name)
         if not isinstance(name, str) or not VIDEO_NAME_RE.match(name):
             raise RelayError(f"invalid video name: {name!r}")
-        path = self._video_dir(sid) / name
+        return self._video_dir(sid) / name
+
+    def get_file(self, sid, name, offset=0):
+        """A chunk of a session's video, for clients that download it piece by piece."""
+        path = self.video_path(sid, name)
         try:
             size = path.stat().st_size
             with open(path, "rb") as f:
@@ -2887,8 +3204,9 @@ class Server:
     def dispatch(self, req):
         rid, op = req.get("id"), req.get("op")
         remote = is_opencode_id(req.get("session")) or (op == "list_sessions" and self.engine.uses_opencode)
-        if op in ("chat", "list_models", "new_session") or remote:  # may block on the backend
-            threading.Thread(target=self._run_op, args=(rid, op, req), daemon=(op != "chat")).start()
+        if op in ("chat", "send_message", "list_models", "new_session") or remote:  # may block on the backend
+            threading.Thread(target=self._run_op, args=(rid, op, req),
+                             daemon=op not in ("chat", "send_message")).start()
         else:
             self._run_op(rid, op, req)
 
@@ -2939,7 +3257,10 @@ class Server:
         return {"path": path, "parent": parent if parent != path else None, "dirs": dirs[:500]}
 
     def op_get_session(self, rid, req):
-        return {"session": self.engine.get_session(req.get("session"))}
+        return {"session": self.engine.get_session(req.get("session"), req.get("known"))}
+
+    def op_send_message(self, rid, req):
+        return {"session": self.engine.send_message(req.get("session"), req.get("text"), req.get("images"))}
 
     def op_update_session(self, rid, req):
         changes = {k: v for k, v in req.items() if k not in ("id", "op", "session")}

@@ -63,7 +63,8 @@ CSP = ("default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; 
        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 # Ops the browser may call through /api/rpc: the relay protocol's, minus the streaming chat.
 RPC_OPS = {"info", "list_sessions", "new_session", "get_session", "update_session", "delete_session",
-           "list_models", "approve", "cancel", "form_reply", "form_cancel", "estimate_video", "list_dirs"}
+           "list_models", "approve", "cancel", "form_reply", "form_cancel", "estimate_video", "list_dirs",
+           "send_message"}
 
 
 def load_relay():
@@ -368,6 +369,8 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         app = self.server.app
         try:
+            if app.guest and u.path == "/api/events":
+                app.own(q.get("session"), self.label)
             if u.path == "/api/events":
                 return self._send(200, app.streams.since(q.get("session", ""), int(q.get("since", 0)), POLL_WAIT))
             if app.guest and u.path in ("/api/image", "/api/video"):
@@ -378,9 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, raw, data["mime"])
             if u.path == "/api/video":
                 name = q.get("name", "")
-                if not app.relay.VIDEO_NAME_RE.match(name):
-                    raise app.relay.RelayError("invalid video name")
-                path = app.engine._video_dir(q.get("session")) / name
+                path = app.engine.video_path(q.get("session"), name)
                 try:
                     size = path.stat().st_size
                     f = open(path, "rb")

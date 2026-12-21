@@ -29,6 +29,7 @@ message that belongs to that request. Requests may be pipelined; replies can arr
 | `approve`        | `session`, `call_id`, `decision` (`allow`, `allow_session`, `deny`), `note?` | `{ok}`        |
 | `estimate_video` | `session` (a video session), `pictures?` (how many are attached) | `{model, resolution, duration, rate_usd, cost_usd, spent_today_usd, daily_cap_usd, allowed, resolutions, max_pictures, pictures_ok, alternative, audio}`; `audio` is null for models without sound; `alternative` is the cheapest model that takes them when `pictures_ok` is false |
 | `get_file`       | `session`, `name` (from a message's `videos`), `offset?`  | `{name, size, offset, data: base64}` (at most 1 MB per call) |
+| `send_message`   | `session: "videomaker"`, `text`, `images?`                | `{session: Session}`, once the message has arrived |
 | `get_image`      | `session`, `image` (a name from a message's `images`)     | `{image, mime, data: base64}`    |
 | `list_dirs`      | `path?` (default: home)                                   | `{path, parent, dirs: [str]}`    |
 | `form_reply`     | `session`, `form_id`, `answer` (object of field key → value); OpenCode only | `{ok}`         |
@@ -150,3 +151,16 @@ object). `permission_mode` can also read `custom` when the rules match no preset
 If the connection drops mid-reply, the relay keeps generating and saves the result.
 A reconnecting client sees `generating: true` and a `partial` last message in `get_session`;
 poll it until `generating` is false.
+
+## Videomaker
+
+With `videomaker.enabled`, `engines` includes `videomaker`: one fixed session, id `videomaker`, which is a
+Claude Code session in tmux on the server. It is not in `list_sessions` and cannot be changed or deleted.
+`send_message` (not `chat`) pastes the text into its terminal; attached pictures are saved in its `inbox/`
+folder and their paths added to the text. It fails when the session is busy, at a dialog, or not running.
+
+There are no events. Poll `get_session`, also while `generating` is false, since the session can go on by
+itself. It adds `state` (`idle`, `busy`, `draft`, `blocked`, `offline`), `note` (the same in words) and
+`version`; send that back as `known` to get only `{id, unchanged: true}` while nothing changed. `cancel`
+presses Escape. Pictures and clips from its folder come through `get_image` and `get_file`; no other files do.
+What it spends is outside `video.daily_cap_usd`. Guest instances of lllm-web never offer it.

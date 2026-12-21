@@ -213,23 +213,26 @@ private fun EngineTabs(state: UiState, vm: AppController) {
     ) {
         state.engines.forEach { engine ->
             val selected = engine == state.engineTab
+            val label = when (engine) {
+                "opencode" -> "OpenCode"
+                "pi" -> "Pi"
+                "image" -> "Images"
+                "video" -> "Videos"
+                "videomaker" -> "Videomaker"
+                else -> "Built-in"
+            }
             Box(
                 Modifier
-                    .weight(1f)
+                    .weight(label.length + 3f) // room by name: five equal tabs would cut the long ones
                     .background(if (selected) Palette.Accent else Color.Transparent, RoundedCornerShape(6.dp))
                     .clickable { vm.selectEngine(engine) }
                     .padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    when (engine) {
-                        "opencode" -> "OpenCode"
-                        "pi" -> "Pi"
-                        "image" -> "Images"
-                        "video" -> "Videos"
-                        else -> "Built-in"
-                    },
-                    color = if (selected) Palette.Bg else Palette.Dim, fontSize = 14.sp,
+                    label, maxLines = 1,
+                    color = if (selected) Palette.Bg else Palette.Dim,
+                    fontSize = if (state.engines.size > 4) 12.sp else 14.sp,
                 )
             }
         }

@@ -110,6 +110,14 @@ fun ChatScreen(state: UiState, vm: AppController) {
     val listState = rememberLazyListState()
     var follow by remember { mutableStateOf(true) }
 
+    // A message that could not be sent goes back in the prompt, unless something new was typed.
+    LaunchedEffect(state.returnedPrompt) {
+        state.returnedPrompt?.let {
+            if (input.isEmpty()) input = it
+            vm.promptReturned()
+        }
+    }
+
     // Stick to the bottom while text streams in, unless the user scrolled up to read.
     LaunchedEffect(listState.isScrollInProgress) {
         if (!listState.isScrollInProgress) follow = !listState.canScrollForward
@@ -290,7 +298,10 @@ fun ChatScreen(state: UiState, vm: AppController) {
             onDismissRequest = { vm.dismissVideoPrompt() },
             title = { Text(if (estimate.allowed) "Generate this video?" else "Daily video budget reached") },
             text = {
+                val link = Regex("https?://|www\\.", RegexOption.IGNORE_CASE).containsMatchIn(state.videoPrompt)
                 Text(
+                    (if (!link) "" else "Your text has a link. The video model can't open links: it only reads the words." +
+                        (if ("videomaker" in state.engines) " For that, use the Videomaker tab." else "") + "\n\n") +
                     "About ${money(estimate.costUsd)}: ${estimate.duration} s at ${estimate.resolution} with " +
                         "${estimate.model}.\nToday: ${money(estimate.spentTodayUsd)} of ${money(estimate.dailyCapUsd)}." +
                         if (estimate.allowed) "" else "\n\nRaise video.daily_cap_usd in the relay config, or pick a " +
@@ -440,10 +451,15 @@ private fun Welcome(state: UiState) {
         Text("✻ Welcome to lllm", color = Palette.Text)
         Text("  ${session.provider} · ${session.model}", color = Palette.Dim, fontSize = 12.sp)
         Text("  ${state.profile?.label}", color = Palette.Dim, fontSize = 12.sp)
-        if (session.engine == "image") {
+        if (session.engine == "videomaker") {
+            Text("  Tell it what you want, with links and pictures. It writes the prompt, tells you the price, and " +
+                     "makes the clip after your OK.", color = Palette.Dim, fontSize = 12.sp)
+            Text("  Its clips are not counted in the daily limit of the Videos tab.", color = Palette.Dim, fontSize = 12.sp)
+        } else if (session.engine == "image") {
             Text("  images · describe a picture, or attach one (+) to edit it", color = Palette.Dim, fontSize = 12.sp)
         } else if (session.engine == "video") {
-            Text("  videos · describe a clip, optionally with pictures (+); each clip costs money",
+            Text("  videos · describe a clip, optionally with pictures (+); each clip costs money. Your words go " +
+                     "straight to the video model, which can't open links.",
                  color = Palette.Dim, fontSize = 12.sp)
         } else if (session.agent) {
             val engine = when (session.engine) {
@@ -960,7 +976,8 @@ private fun PromptBar(
 ) {
     val imageSession = state.session?.engine == "image"
     val videoSession = state.session?.engine == "video"
-    val mediaSession = imageSession || videoSession
+    val maker = state.session?.engine == "videomaker"
+    val mediaSession = imageSession || videoSession || maker
     Column(
         Modifier
             .background(Palette.Bg)
@@ -991,6 +1008,7 @@ private fun PromptBar(
             val n = attachments.size
             Text(
                 when {
+                    maker -> if (n == 1) "1 picture" else "$n pictures"
                     videoSession && n == 1 -> "first frame"
                     videoSession -> "$n reference pictures"
                     n == 1 -> "edit this image"
@@ -1039,6 +1057,7 @@ private fun PromptBar(
                     Text(
                         when {
                             !state.connected -> "Not connected"
+                            maker -> "Tell Videomaker what you want…"
                             imageSession && state.attachments.isNotEmpty() -> "How should it change?"
                             imageSession -> "Describe an image…"
                             videoSession && state.attachments.isNotEmpty() -> "What happens next?"
@@ -1080,10 +1099,10 @@ private fun PromptBar(
         ) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    session?.model ?: "",
+                    if (maker) "${session?.model} · ${session?.note} · not in the daily limit" else session?.model ?: "",
                     Modifier
                         .weight(1f, fill = false)
-                        .clickable(enabled = state.connected) { onModel() }
+                        .clickable(enabled = state.connected && !maker) { onModel() }
                         .padding(vertical = 5.dp),
                     color = Palette.Dim, fontSize = 11.sp, lineHeight = 14.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,

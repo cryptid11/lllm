@@ -154,6 +154,13 @@ it is ready (Replicate's links expire after about an hour); tap ▶ to play it, 
 Movies/lllm. Put the Replicate token in `~/.config/lllm/replicate.token` (or `REPLICATE_API_TOKEN`)
 on the server only. The Replicate code is ported from `vm.py` in the videomaker project.
 
+### Videomaker
+
+The Videos tab sends your words straight to the video model. The Videomaker tab talks to a Claude Code
+session on the server instead (`videomaker` in the config: `enabled`, `dir`, `tmux`). It can open links, look
+at pictures and write the prompt, and it quotes a price before generating. Its spending is **not** counted in
+`video.daily_cap_usd`, and guests never get this tab because that session can run commands on the server.
+
 ### Agent engine: Pi
 
 With `"engine": "pi"` in `config.json`, new sessions run on [Pi](https://pi.dev) instead of the

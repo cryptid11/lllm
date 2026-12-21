@@ -82,6 +82,8 @@ data class UiState(
     val videoEstimate: VideoEstimate? = null,
     /** Video sessions: a prompt waiting for the user to accept its cost. */
     val videoPrompt: String? = null,
+    /** A message that could not be sent, to put back in the prompt. */
+    val returnedPrompt: String? = null,
     /** Video sessions: the provider's status of the clip being made (starting, processing). */
     val videoStatus: String? = null,
 ) {
@@ -91,7 +93,7 @@ data class UiState(
      *  chats) go with the local agent's tab. */
     private fun inTab(s: SessionSummary): Boolean {
         if (engineTab == null) return true
-        val home = if (s.engine in engines) s.engine else engines.firstOrNull { it !in setOf("opencode", "image", "video") }
+        val home = if (s.engine in engines) s.engine else engines.firstOrNull { it !in setOf("opencode", "image", "video", SessionDetail.VIDEOMAKER) }
         return home == engineTab
     }
     val visibleSessions get() = sessions.filter { it.archived == showArchived && it.id !in pendingDelete && inTab(it) }
@@ -278,6 +280,8 @@ class AppController(private val app: Application) {
     }
 
     fun selectEngine(engine: String) {
+        // Videomaker is one ongoing conversation, so its tab opens it directly.
+        if (engine == SessionDetail.VIDEOMAKER) return openSession(engine)
         uiPrefs.edit().putString("engineTab", engine).apply()
         _state.update { it.copy(engineTab = engine) }
     }
@@ -525,27 +529,31 @@ class AppController(private val app: Application) {
             )
         }
         if (detail.engine == "video") refreshVideoEstimate()
-        if (detail.generating) pollWhileGenerating(id)
+        if (detail.generating || detail.engine == SessionDetail.VIDEOMAKER) pollWhileGenerating(id)
     }
 
-    /** A reply started by an earlier connection is still being written on the server: watch it. */
+    /** A reply started by an earlier connection is still being written on the server: watch it.
+     *  Videomaker can go on by itself (its helper answers, a clip is ready), so it is always watched. */
     private fun pollWhileGenerating(id: String) {
         pollJob?.cancel()
         pollJob = withClient { c ->
             while (true) {
-                delay(1500)
-                val detail = SessionDetail.from(c.call("get_session", mapOf("session" to id)))
+                delay(if (id == SessionDetail.VIDEOMAKER) 2500 else 1500)
+                val known = s.session?.version?.let { mapOf("known" to it) } ?: emptyMap()
+                val data = c.call("get_session", mapOf("session" to id) + known)
                 if (s.session?.id != id || chatId != null) return@withClient
+                if (data.getJSONObject("session").optBoolean("unchanged")) continue
+                val detail = SessionDetail.from(data)
                 _state.update {
                     it.copy(
                         session = detail,
                         messages = detail.messages,
-                        generatingSince = if (detail.generating) it.generatingSince else null,
+                        generatingSince = if (detail.generating) it.generatingSince ?: System.currentTimeMillis() else null,
                         pendingApproval = detail.pendingApproval,
                         pendingForm = detail.pendingForm,
                     )
                 }
-                if (!detail.generating) {
+                if (!detail.generating && id != SessionDetail.VIDEOMAKER) {
                     refreshSessions()
                     return@withClient
                 }
@@ -585,8 +593,46 @@ class AppController(private val app: Application) {
         }
         val images = s.attachments
         _state.update { it.copy(attachments = emptyList()) }
-        send(session.id, t, images)
+        if (session.engine == SessionDetail.VIDEOMAKER) tellVideomaker(t, images) else send(session.id, t, images)
         return true
+    }
+
+    fun promptReturned() = _state.update { it.copy(returnedPrompt = null) }
+
+    private fun encode(images: List<ImageInput>) = images.map { image ->
+        image.ref?.let { mapOf("ref" to it) } ?: mapOf("data" to Base64.encodeToString(image.jpeg, Base64.NO_WRAP))
+    }
+
+    /** Types the message into the Videomaker session on the server; polling then shows what it does. */
+    private fun tellVideomaker(text: String, images: List<ImageInput>) = withClient { c ->
+        val id = SessionDetail.VIDEOMAKER
+        pollJob?.cancel()
+        val before = s.messages
+        _state.update {
+            it.copy(messages = it.messages + ChatMessage("user", text, images = images.mapNotNull { i -> i.ref }),
+                    generatingSince = System.currentTimeMillis())
+        }
+        try {
+            val data = c.call("send_message", mapOf("session" to id, "text" to text, "images" to encode(images)),
+                              timeoutMs = 120_000)
+            val detail = SessionDetail.from(data)
+            if (s.session?.id != id) return@withClient
+            _state.update {
+                it.copy(session = detail, messages = detail.messages,
+                        generatingSince = if (detail.generating) it.generatingSince else null)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (s.session?.id == id) {
+                _state.update {
+                    it.copy(messages = before, generatingSince = null, returnedPrompt = text,
+                            attachments = it.attachments.ifEmpty { images })
+                }
+            }
+            throw e
+        } finally {
+            if (s.session?.id == id && s.screen == Screen.Chat) pollWhileGenerating(id)
+        }
     }
 
     private fun command(t: String): Boolean {
@@ -642,10 +688,7 @@ class AppController(private val app: Application) {
 
     private fun send(sessionId: String, text: String, images: List<ImageInput> = emptyList()) = withClient { c ->
         pollJob?.cancel()
-        val attachments = images.map { image ->
-            image.ref?.let { mapOf("ref" to it) } ?: mapOf("data" to Base64.encodeToString(image.jpeg, Base64.NO_WRAP))
-        }
-        val stream = c.chat(sessionId, text, attachments)
+        val stream = c.chat(sessionId, text, encode(images))
         chatId = stream.id
         val user = ChatMessage("user", text, images = images.mapNotNull { it.ref })
         _state.update {

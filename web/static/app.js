@@ -78,7 +78,7 @@
     return Math.floor(s / 86400) + "d ago";
   }
   const money = (x) => "$" + Number(x || 0).toFixed(Number(x || 0) < 0.1 ? 3 : 2);
-  const engineName = (e) => ({ opencode: "OpenCode", pi: "Pi", image: "Images", video: "Videos", builtin: "Chat" })[e] || "Built-in";
+  const engineName = (e) => ({ opencode: "OpenCode", pi: "Pi", image: "Images", video: "Videos", videomaker: "Videomaker", builtin: "Chat" })[e] || "Built-in";
 
   function inline(text, into) {
     const re = /\*\*([^*]+)\*\*|`([^`]+)`/g;
@@ -138,7 +138,7 @@
   const inTab = (s) => {
     if (!S.tab) return true;
     const engines = S.info.engines || [];
-    const home = engines.includes(s.engine) ? s.engine : engines.find((e) => !["opencode", "image", "video"].includes(e));
+    const home = engines.includes(s.engine) ? s.engine : engines.find((e) => !["opencode", "image", "video", "videomaker"].includes(e));
     return home === S.tab;
   };
 
@@ -148,6 +148,8 @@
     tabs.hidden = engines.length < 2 || !!S.session;
     tabs.replaceChildren(...engines.map((e) => {
       const b = el("button", e === S.tab ? "on" : "", engineName(e));
+      // Videomaker is one ongoing conversation, so its tab opens it directly.
+      if (e === "videomaker") { b.onclick = guard(() => openSession(e)); return b; }
       b.onclick = () => { S.tab = e; try { localStorage.setItem("lllm_tab", e); } catch (_) {} renderList(); };
       return b;
     }));
@@ -243,17 +245,19 @@
     applyDetail(d);
     if (d.engine === "video") refreshEstimate();
     renderChat();
-    if (d.generating) startPolling(id); else stopPolling();
+    if (d.generating || d.engine === "videomaker") startPolling(id); else stopPolling();
   }
 
   function startPolling(id) {
     stopPolling();
     S.pollTimer = setInterval(guard(async () => {
       if (!S.session || S.session.id !== id || S.ours) return stopPolling();
-      const d = (await rpc("get_session", { session: id })).session;
+      const d = (await rpc("get_session", { session: id, known: S.session.version })).session;
+      if (d.unchanged || S.ours || !S.session || S.session.id !== id) return;
       applyDetail(d);
       renderChat();
-      if (!d.generating) { stopPolling(); if (d.engine === "video") refreshEstimate(); }
+      // Videomaker can go on by itself (its helper answers, a clip is ready), so it is always watched.
+      if (!d.generating && d.engine !== "videomaker") { stopPolling(); if (d.engine === "video") refreshEstimate(); }
     }), 2000);
   }
   function stopPolling() { clearInterval(S.pollTimer); S.pollTimer = null; }
@@ -297,8 +301,12 @@
     const w = el("div", "welcome");
     w.append(el("b", "", "✻ Welcome to lllm"), document.createElement("br"));
     w.append(`  ${d.provider} · ${d.model}`, document.createElement("br"));
-    if (d.engine === "image") w.append("  images · describe a picture, or attach one (+) to edit it");
-    else if (d.engine === "video") w.append("  videos · describe a clip, optionally with pictures (+); each clip costs money");
+    if (d.engine === "videomaker") {
+      w.append("  Tell it what you want, with links and pictures. It writes the prompt, tells you the price, and makes the clip after your OK.",
+        document.createElement("br"), "  Its clips are not counted in the daily limit of the Videos tab.");
+    } else if (d.engine === "image") w.append("  images · describe a picture, or attach one (+) to edit it");
+    else if (d.engine === "video") w.append("  videos · describe a clip, optionally with pictures (+); each clip costs money. " +
+      "Your words go straight to the video model, which can't open links.");
     else if (d.agent) w.append(`  ${engineName(d.engine)} agent · ${d.permission_mode} · ${d.cwd}`);
     else w.append("  chat only");
     nodes.push(w);
@@ -428,14 +436,15 @@
     if (S.pendingForm) { card.append(formCard(S.pendingForm)); $("composer").hidden = true; }
     else if (S.pendingApproval) card.append(approvalCard(S.pendingApproval));
 
-    const media = d.engine === "image" || d.engine === "video";
+    const maker = d.engine === "videomaker";
+    const media = d.engine === "image" || d.engine === "video" || maker;
     $("attach").hidden = !media;
     const att = $("attachment");
     const n = S.attachments.length;
     att.hidden = !(media && n);
     if (n) {
       const most = (S.estimate && S.estimate.max_pictures) || 1;
-      const label = d.engine === "video" ? (n === 1 ? "first frame" : n <= most ? `${n} reference pictures`
+      const label = maker ? (n === 1 ? "1 picture" : `${n} pictures`) : d.engine === "video" ? (n === 1 ? "first frame" : n <= most ? `${n} reference pictures`
         : `${n} pictures · ${d.model} uses only ${most}, you can switch when sending`)
         : (n === 1 ? "edit this image" : `combine ${n} images`);
       const items = S.attachments.map((a, i) => {
@@ -453,7 +462,7 @@
       att.lastChild.append(...items);
     }
     const input = $("input");
-    input.placeholder = d.engine === "image" ? (n ? "How should it change?" : "Describe an image…")
+    input.placeholder = maker ? "Tell Videomaker what you want…" : d.engine === "image" ? (n ? "How should it change?" : "Describe an image…")
       : d.engine === "video" ? (n ? "What happens next?" : "Describe a video…") : `Message ${d.model}…`;
     const send = $("send");
     send.textContent = S.generatingSince ? "■" : "➤";
@@ -465,7 +474,8 @@
     const model = el("button", "model", d.model + " ▾");
     model.title = "Change model";
     model.onclick = guard(pickModel);
-    grow.append(model);
+    if (maker) grow.append(el("span", "", `${d.model} · ${d.note} · not in the daily limit`));
+    else grow.append(model);
     if (d.engine === "video" && S.estimate) {
       const e = S.estimate;
       const sound = typeof e.audio === "boolean" ? (e.audio ? " · sound" : " · silent") : "";
@@ -631,8 +641,10 @@
     const n = S.attachments.length;
     const pictures = (n > 1 ? `, using ${n} pictures` : n === 1 ? ", starting from your picture" : "") +
       (e.audio === false ? ", without sound" : "");
+    const link = !/https?:\/\/|www\./i.test($("input").value) ? "" : "Your text has a link. The video model can't open links: it only reads the words." +
+      (S.info.engines.includes("videomaker") ? " For that, use the Videomaker tab." : " Describe what is in it instead.") + "\n\n";
     const ok = await modal(e.allowed ? "Generate this video?" : "Daily video budget reached",
-      el("div", "", `About ${money(e.cost_usd)}: ${e.duration} s at ${e.resolution} with ${e.model}${pictures}.\n` +
+      el("div", "", `${link}About ${money(e.cost_usd)}: ${e.duration} s at ${e.resolution} with ${e.model}${pictures}.\n` +
         `Today: ${money(e.spent_today_usd)} of ${money(e.daily_cap_usd)}.` + (e.allowed ? "" : over)),
       e.allowed ? [["Cancel", false, "o"], [`Generate · ${money(e.cost_usd)}`, true, ""]] : [["Close", false, "o"]]);
     return ok ? e : null;
@@ -648,6 +660,7 @@
     const d = S.session;
     const text = $("input").value.trim();
     if (!d || !text || S.generatingSince) return;
+    if (d.engine === "videomaker") return tellVideomaker(d, text);
     if (d.engine === "video" && !await confirmVideo(d)) return;
     const draft = { text, attachments: S.attachments };
     const images = S.attachments.map((a) => (a.ref ? { ref: a.ref } : { data: a.data }));
@@ -673,6 +686,27 @@
       throw e;
     }
     stream(d.id, seq, draft);
+  }
+
+  /** Types the message into the Videomaker session on the server; polling then shows what it does. */
+  async function tellVideomaker(d, text) {
+    const draft = { text, attachments: S.attachments };
+    const images = S.attachments.map((a) => (a.ref ? { ref: a.ref } : { data: a.data }));
+    S.attachments = [];
+    $("input").value = "";
+    autosize();
+    S.messages = [...S.messages, { role: "user", content: text, images: images.filter((i) => i.ref).map((i) => i.ref) }];
+    S.generatingSince = Date.now();
+    S.ours = S.stick = true;
+    renderChat();
+    let sent = null, failed = null;
+    try { sent = (await rpc("send_message", { session: d.id, text, images })).session; } catch (e) { failed = e; }
+    S.ours = false;
+    if (!S.session || S.session.id !== d.id) { if (failed) throw failed; return; }
+    if (failed) { restoreDraft(draft); S.generatingSince = null; await reload(d.id).catch(() => {}); throw failed; }
+    applyDetail(sent);
+    renderChat();
+    startPolling(d.id);
   }
 
   const reply = () => { for (let i = S.messages.length - 1; i >= 0; i--) if (S.messages[i].role === "assistant") return S.messages[i]; return null; };
