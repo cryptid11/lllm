@@ -907,6 +907,8 @@ VIDEO_MODELS = {
 # ("task_type r2v does not support model seedance-1-0-pro-fast", tested 2026-12-21).
 VIDEO_REFERENCES = {"1-pro-fast": 0, "1-lite": 0, "2.0-mini": 9, "2.0-fast": 9, "2.0": 9,
                     "2.5": 30, "2.6-flash": 30, "2.6": 30}
+# Models that generate a soundtrack (input generate_audio, on by default); the 1.x ones are silent.
+VIDEO_AUDIO = {"2.0-mini", "2.0-fast", "2.0", "2.5", "2.6-flash", "2.6"}
 VIDEO_NAME_RE = re.compile(r"^vid-[0-9]{1,6}\.mp4$")
 FILE_CHUNK = 1_000_000
 
@@ -981,6 +983,16 @@ class Replicate:
                     f.write(chunk)
         except (urllib.error.URLError, OSError) as e:
             raise BackendError(f"cannot download the video: {getattr(e, 'reason', e)}") from None
+
+
+def video_failure(raw):
+    """(message, kind) for a failed prediction; kind lets clients offer the right way out."""
+    if "output audio may be related to copyright" in raw:
+        request = re.search(r"request ID: ([\w-]+)", raw)
+        return ("The model's own copyright filter blocked the soundtrack it had just made. This clip does not count "
+                "against today's budget. Try again, or turn the sound off"
+                + (f" (request {request.group(1)})" if request else ""), "audio_copyright")
+    return raw, None
 
 
 def video_rate(model, resolution):
@@ -1876,6 +1888,10 @@ class Engine:
                         raise RelayError(f"not a directory: {value}")
                 if key == "allowed_tools" and not (isinstance(value, list) and all(isinstance(t, str) for t in value)):
                     raise RelayError("allowed_tools must be a list of tool names")
+                if key == "options" and session.get("engine") == "video" and isinstance(value, dict):
+                    if not isinstance(value.get("audio", True), bool):
+                        raise RelayError("audio must be true or false")
+                    value = {**(session.get("options") or {}), **value}  # clients may send only some
                 session[key] = value
             if "model" in changes and session.get("engine") == "video" and session["model"] in VIDEO_MODELS:
                 # Models offer different resolutions: move to one this model has (its cheapest).
@@ -2383,7 +2399,8 @@ class Engine:
         other = self._video_alternative(model, resolution, duration, pictures) if pictures > most else None
         alternative = other and {"model": other[0], "resolution": other[1], "duration": duration, "cost_usd": other[2],
                                  "allowed": spent + other[2] <= cap + 1e-9}
-        return {"max_pictures": most, "pictures_ok": pictures <= most, "alternative": alternative, "model": model, "resolution": resolution, "duration": duration, "rate_usd": rate, "cost_usd": cost,
+        audio = bool(options.get("audio", True)) if model in VIDEO_AUDIO else None  # None: no sound at all
+        return {"audio": audio, "max_pictures": most, "pictures_ok": pictures <= most, "alternative": alternative, "model": model, "resolution": resolution, "duration": duration, "rate_usd": rate, "cost_usd": cost,
                 "spent_today_usd": spent, "daily_cap_usd": cap, "allowed": spent + cost <= cap + 1e-9,
                 "resolutions": offered}
 
@@ -2452,6 +2469,8 @@ class Engine:
 
         try:
             body = {"prompt": text, "resolution": estimate["resolution"], "duration": estimate["duration"]}
+            if estimate["audio"] is not None:
+                body["generate_audio"] = estimate["audio"]
             uploads = [replicate.upload((self._image_dir(sid) / name).read_bytes(), name,
                                         IMAGE_MIME[name.rsplit(".", 1)[1]]) for name in inputs]
             if len(uploads) == 1:
@@ -2500,8 +2519,11 @@ class Engine:
             status, error = "error", f"{type(e).__name__}: {e}"
         if prediction and status != "done":
             self._spend({"session": sid, "prediction": prediction, "refund": estimate["cost_usd"]})
+        error, kind = video_failure(error) if error else (error, None)
         fields = {"stats": {"wall_sec": round(time.monotonic() - started, 2), "cost_usd": estimate["cost_usd"],
                             "video_seconds": estimate["duration"]}}
+        if kind:
+            fields["error_kind"] = kind
         if produced:
             fields["videos"] = produced
         with self.store.lock:

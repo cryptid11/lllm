@@ -146,6 +146,27 @@ class VideoEngineTest(unittest.TestCase):
         details = self.client.call("list_models", provider="video")["data"]["details"]
         self.assertEqual((details["2.0-mini"]["max_pictures"], details["1-lite"]["max_pictures"]), (9, 1))
 
+    def test_sound_can_be_turned_off(self):
+        s = self.session()
+        estimate = lambda: self.client.call("estimate_video", session=s["id"])["data"]  # noqa: E731
+        self.assertIsNone(estimate()["audio"])  # 1-pro-fast is silent
+        self.chat(s["id"], "a quiet fox")
+        self.assertNotIn("generate_audio", self.mock_state()["created"][-1]["input"])
+        self.client.call("update_session", session=s["id"], model="2.0-mini")
+        self.assertIs(estimate()["audio"], True)
+        end = self.chat(s["id"], "a song")[-1]
+        self.assertEqual((end["status"], end["message"]["error_kind"]), ("error", "audio_copyright"))
+        self.assertIn("copyright filter blocked the soundtrack", end["error"])
+        self.assertIn("(request cgt-1-ab)", end["error"])
+        self.assertEqual(estimate()["spent_today_usd"], 0.075)  # refunded
+        self.client.call("update_session", session=s["id"], options={"audio": False})
+        self.assertIs(estimate()["audio"], False)
+        # An older client that only knows these two keeps the choice.
+        self.client.call("update_session", session=s["id"], options={"resolution": "480p", "duration": 5})
+        self.assertEqual(self.chat(s["id"], "a song")[-1]["status"], "done")
+        self.assertIs(self.mock_state()["created"][-1]["input"]["generate_audio"], False)
+        self.assertIn("true or false", self.client.call("update_session", session=s["id"], options={"audio": "no"})["error"])
+
     def test_daily_cap_counts_spend_and_refunds_failures(self):
         s = self.session()
         self.client.call("update_session", session=s["id"], options={"resolution": "1080p", "duration": 10})  # $0.60

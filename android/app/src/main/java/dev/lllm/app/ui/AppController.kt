@@ -370,9 +370,20 @@ class AppController(private val app: Application) {
         _state.update { it.copy(videoEstimate = estimate) }
     }
 
-    fun setVideoOptions(resolution: String, duration: Int) = withClient { c ->
+    /** Sends the last message again (the price is confirmed as usual), optionally with the sound off. */
+    fun retryVideo(silent: Boolean) = withClient { c ->
         val id = s.session?.id ?: return@withClient
-        val options = mapOf("resolution" to resolution, "duration" to duration)
+        val user = s.messages.lastOrNull { it.isUser } ?: return@withClient
+        if (s.generating) return@withClient
+        if (silent) c.call("update_session", mapOf("session" to id, "options" to mapOf("audio" to false)))
+        _state.update { it.copy(attachments = user.images.map { name -> ImageInput(ref = name) }) }
+        requestVideo(id, user.content)
+    }
+
+    fun setVideoOptions(resolution: String, duration: Int, audio: Boolean?) = withClient { c ->
+        val id = s.session?.id ?: return@withClient
+        val options = mapOf("resolution" to resolution, "duration" to duration) +
+            (if (audio != null) mapOf("audio" to audio) else emptyMap())
         val detail = SessionDetail.from(c.call("update_session", mapOf("session" to id, "options" to options)))
         val estimate = VideoEstimate.from(c.call("estimate_video", mapOf("session" to id)))
         _state.update { it.copy(session = detail, videoEstimate = estimate) }

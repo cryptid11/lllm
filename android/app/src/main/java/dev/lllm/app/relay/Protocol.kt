@@ -44,6 +44,8 @@ data class VideoEstimate(
     val maxPictures: Int = 1,
     /** If not: the cheapest model that does. */
     val alternative: VideoAlternative? = null,
+    /** Sound on or off; null when the model makes silent clips. */
+    val audio: Boolean? = null,
 ) {
     companion object {
         fun from(o: JSONObject) = VideoEstimate(
@@ -57,6 +59,7 @@ data class VideoEstimate(
             resolutions = o.optJSONArray("resolutions")?.strings().orEmpty(),
             picturesOk = o.optBoolean("pictures_ok", true),
             maxPictures = o.optInt("max_pictures", 1),
+            audio = if (o.isNull("audio")) null else o.optBoolean("audio"),
             alternative = o.optJSONObject("alternative")?.let {
                 VideoAlternative(it.optString("model"), it.optString("resolution"), it.optInt("duration"),
                                  it.optDouble("cost_usd"), it.optBoolean("allowed"))
@@ -247,6 +250,8 @@ data class ChatMessage(
     val images: List<String> = emptyList(),
     /** Video sessions: clips produced by this message, fetched with get_file. */
     val videos: List<String> = emptyList(),
+    /** Why it failed, when there is a specific way out ("audio_copyright": retry without sound). */
+    val errorKind: String? = null,
 ) {
     val isUser get() = role == "user"
     val isTool get() = role == "tool"
@@ -270,6 +275,7 @@ data class ChatMessage(
                 approval = o.str("approval"),
                 images = o.optJSONArray("images")?.strings().orEmpty(),
                 videos = o.optJSONArray("videos")?.strings().orEmpty(),
+                errorKind = o.str("error_kind"),
             )
         }
     }

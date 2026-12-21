@@ -224,6 +224,7 @@
     $("footer").hidden = false;
     $("archived").hidden = true;
     Object.assign(S, { pendingApproval: null, pendingForm: null, live: {}, attachments: [], estimate: null, videoStatus: null });
+    S.stick = true;
     $("chat").replaceChildren(el("div", "empty", "Loading…"));
     await reload(id);
   }
@@ -264,11 +265,20 @@
   }
 
   // ---------------------------------------------------------------- transcript
+  const imageSizes = new Map();
   function mediaImage(sid, name, small) {
     const box = el("div", "media");
     const img = el("img");
     img.alt = name;
-    blobUrl(imagePath(sid, name)).then((u) => { img.src = u; }).catch((e) => box.replaceChildren(el("span", "tail err", e.message)));
+    const path = imagePath(sid, name);
+    // Known sizes keep the layout still when the chat is redrawn; a first load may push the end down.
+    if (imageSizes.has(path)) [img.width, img.height] = imageSizes.get(path);
+    img.onload = () => {
+      imageSizes.set(path, [img.naturalWidth, img.naturalHeight]);
+      if (S.stick) $("chat").scrollTop = $("chat").scrollHeight;
+    };
+    if (blobs.has(path)) img.src = blobs.get(path);
+    else blobUrl(path).then((u) => { img.src = u; }).catch((e) => box.replaceChildren(el("span", "tail err", e.message)));
     img.onclick = () => viewImage(sid, name);
     box.append(img);
     if (small) box.classList.add("small");
@@ -279,7 +289,6 @@
     const d = S.session;
     if (!d) return;
     const log = $("chat");
-    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     $("title").textContent = d.title || "New session";
     const cwd = d.agent && d.cwd ? " · " + d.cwd : "";
     setState(`${S.info.host}${cwd}`, S.generatingSince ? "busy" : "ok");
@@ -324,7 +333,7 @@
       });
       const media = (m.images || []).length || (m.videos || []).length;
       const calls = m.tool_calls || [];
-      if (m.content || (!streaming && !calls.length && !media)) {
+      if (m.content || (!streaming && !calls.length && !media && !m.status)) {
         const say = el("div", "say" + (streaming ? " streaming" : ""));
         say.append(el("span", "bullet", "●"), markdown(m.content || " "));
         a.append(say);
@@ -334,7 +343,10 @@
       const st = m.stats || {};
       const stats = [st.eval_count ? st.eval_count + " tokens" : "", st.tokens_per_sec ? st.tokens_per_sec.toFixed(1) + " tok/s" : "",
         st.wall_sec ? st.wall_sec.toFixed(1) + "s" : "", st.cost_usd ? money(st.cost_usd) : ""].filter(Boolean).join(" · ");
-      if (note) a.append(el("div", "tail err", note));
+      // Clips that failed before the relay told this case apart only have the raw text.
+      const blockedSound = m.error_kind === "audio_copyright" || /output audio may be related to copyright/.test(m.error || "");
+      if (m.status === "error" && blockedSound) a.append(soundBlocked(m, i === S.messages.length - 1 && !S.generatingSince));
+      else if (note) a.append(el("div", "tail err", note));
       else if (stats && !streaming) a.append(el("div", "tail", stats));
       nodes.push(a);
     });
@@ -344,9 +356,42 @@
       wk.append(el("span", "", `(${S.videoStatus ? S.videoStatus + " · " : ""}${secs}s · ■ to interrupt)`));
       nodes.push(wk);
     }
+    const top = log.scrollTop;
     log.replaceChildren(...nodes);
-    if (atBottom || S.ours) log.scrollTop = log.scrollHeight;
+    log.scrollTop = S.stick ? log.scrollHeight : top;
     renderFooter();
+  }
+
+  function soundBlocked(m, last) {
+    const c = el("div", "card");
+    c.append(el("div", "", "The model's own copyright filter blocked the soundtrack it had just made, so there is no clip. " +
+      "It does not count against today's budget."));
+    if (last) {
+      const btns = el("div", "btns");
+      const silent = el("button", "btn", "Try again without sound");
+      silent.onclick = guard(() => retryVideo(true));
+      const again = el("button", "btn o", "Try again");
+      again.onclick = guard(() => retryVideo(false));
+      btns.append(silent, again);
+      c.append(btns);
+    }
+    const id = /request (?:ID: )?([\w-]+)\)/.exec(m.error || "");
+    if (id) c.append(el("div", "hint", "Request " + id[1]));
+    return c;
+  }
+
+  /** Sends the last message again; the price is confirmed as usual. */
+  async function retryVideo(silent) {
+    const user = [...S.messages].reverse().find((m) => m.role === "user");
+    if (!user || S.generatingSince) return;
+    if (silent) applyUpdate(await rpc("update_session", { session: S.session.id, options: { audio: false } }));
+    const typed = { text: $("input").value, attachments: S.attachments };
+    $("input").value = user.content;
+    S.attachments = (user.images || []).map((ref) => ({ ref }));
+    renderFooter();
+    autosize();
+    await submit();
+    if (typed.text.trim() || typed.attachments.length) { $("input").value = typed.text; S.attachments = typed.attachments; renderFooter(); autosize(); }
   }
 
   function toolView(call, result, live) {
@@ -423,7 +468,8 @@
     grow.append(model);
     if (d.engine === "video" && S.estimate) {
       const e = S.estimate;
-      const b = el("button", "acc", `· ${e.resolution} · ${e.duration}s · ~${money(e.cost_usd)}`);
+      const sound = typeof e.audio === "boolean" ? (e.audio ? " · sound" : " · silent") : "";
+      const b = el("button", "acc", `· ${e.resolution} · ${e.duration}s${sound} · ~${money(e.cost_usd)}`);
       b.onclick = videoSettings;
       grow.append(b);
     }
@@ -583,7 +629,8 @@
     const over = S.info.engine === "guest" ? "\n\nTry again tomorrow, or pick a cheaper model, resolution or length."
       : "\n\nRaise video.daily_cap_usd in the relay config, or pick a cheaper model, resolution or length.";
     const n = S.attachments.length;
-    const pictures = n > 1 ? `, using ${n} pictures` : n === 1 ? ", starting from your picture" : "";
+    const pictures = (n > 1 ? `, using ${n} pictures` : n === 1 ? ", starting from your picture" : "") +
+      (e.audio === false ? ", without sound" : "");
     const ok = await modal(e.allowed ? "Generate this video?" : "Daily video budget reached",
       el("div", "", `About ${money(e.cost_usd)}: ${e.duration} s at ${e.resolution} with ${e.model}${pictures}.\n` +
         `Today: ${money(e.spent_today_usd)} of ${money(e.daily_cap_usd)}.` + (e.allowed ? "" : over)),
@@ -612,6 +659,7 @@
       { role: "assistant", content: "", partial: true }];
     S.generatingSince = Date.now();
     S.ours = true;
+    S.stick = true;
     renderChat();
     let seq;
     try {
@@ -668,7 +716,7 @@
           case "progress": S.videoStatus = ev.status; break;
           // Refused before starting: nothing was saved on the server, so give the message back.
           case "error": notice(ev.error); if (S.session && S.session.id === sid) restoreDraft(draft); finished = true; break;
-          case "end": finished = true; if (ev.status === "error" && ev.error) notice(ev.error); break;
+          case "end": finished = true; break; // a failure is shown in the chat
         }
       }
       if (!batch.running) finished = true;
@@ -761,7 +809,7 @@
   async function videoSettings() {
     const e = S.estimate;
     if (!e) return;
-    let resolution = e.resolution, duration = e.duration;
+    let resolution = e.resolution, duration = e.duration, audio = e.audio;
     const body = el("div");
     const group = (label, values, get, set, fmt) => {
       body.append(el("div", "hint", label));
@@ -776,10 +824,13 @@
     };
     group("Resolution", e.resolutions, () => resolution, (v) => { resolution = v; }, (v) => v);
     group("Length", [5, 10], () => duration, (v) => { duration = v; }, (v) => v + " seconds");
+    if (typeof e.audio === "boolean") group("Sound", [true, false], () => audio, (v) => { audio = v; }, (v) => (v ? "On" : "Off"));
+    else body.append(el("div", "hint", `${e.model} makes silent clips; the 2.x models add sound.`));
     body.append(el("div", "hint", "Change the model by tapping its name."));
     if (!await modal("Video settings", body, [["Cancel", false, "o"], ["Apply", true, ""]])) return;
     try {
-      applyUpdate(await rpc("update_session", { session: S.session.id, options: { resolution, duration } }));
+      const options = typeof audio === "boolean" ? { resolution, duration, audio } : { resolution, duration };
+      applyUpdate(await rpc("update_session", { session: S.session.id, options }));
       await refreshEstimate();
     } catch (err) { notice(err.message); }
   }
@@ -841,6 +892,17 @@
       img.src = url;
     });
   }
+  // Follow the end of the chat until the user scrolls up. Content that grows or is redrawn also
+  // fires scroll events, so only a move up without the content shrinking counts.
+  let lastTop = 0, lastHeight = 0;
+  $("chat").addEventListener("scroll", () => {
+    const log = $("chat");
+    if (log.scrollHeight - log.scrollTop - log.clientHeight < 80) S.stick = true;
+    else if (log.scrollTop < lastTop && log.scrollHeight >= lastHeight) S.stick = false;
+    lastTop = log.scrollTop;
+    lastHeight = log.scrollHeight;
+  });
+  new ResizeObserver(() => { if (S.stick) $("chat").scrollTop = $("chat").scrollHeight; }).observe($("chat"));
   $("attach").onclick = () => $("file").click();
   $("file").onchange = guard(async () => {
     const files = [...$("file").files];

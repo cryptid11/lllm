@@ -27,7 +27,7 @@ message that belongs to that request. Requests may be pipelined; replies can arr
 | `chat`           | `session`, `text`, `images?` (image/video sessions: a list of `{data: base64}` or `{ref: name}`) | streamed events (below) |
 | `cancel`         | `target` (a `chat` request id on this connection) or `session` (works from any connection) | `{cancelled: bool}` |
 | `approve`        | `session`, `call_id`, `decision` (`allow`, `allow_session`, `deny`), `note?` | `{ok}`        |
-| `estimate_video` | `session` (a video session), `pictures?` (how many are attached) | `{model, resolution, duration, rate_usd, cost_usd, spent_today_usd, daily_cap_usd, allowed, resolutions, max_pictures, pictures_ok, alternative}`; `alternative` is the cheapest model that takes them when `pictures_ok` is false |
+| `estimate_video` | `session` (a video session), `pictures?` (how many are attached) | `{model, resolution, duration, rate_usd, cost_usd, spent_today_usd, daily_cap_usd, allowed, resolutions, max_pictures, pictures_ok, alternative, audio}`; `audio` is null for models without sound; `alternative` is the cheapest model that takes them when `pictures_ok` is false |
 | `get_file`       | `session`, `name` (from a message's `videos`), `offset?`  | `{name, size, offset, data: base64}` (at most 1 MB per call) |
 | `get_image`      | `session`, `image` (a name from a message's `images`)     | `{image, mime, data: base64}`    |
 | `list_dirs`      | `path?` (default: home)                                   | `{path, parent, dirs: [str]}`    |
@@ -128,7 +128,8 @@ configured models (each pairs a generate model with an edit model on Hugging Fac
 models for a clip of `text`, optionally starting from an attached image (`images`, as in image
 sessions; one picture is the first frame, several are sent as reference images, which only some
 models accept). The model is the session's `model` (see `list_models` with `provider: "video"`);
-`options` holds `resolution` and `duration`. Clients call `estimate_video` and show the cost before
+`options` holds `resolution`, `duration` and `audio` (sound on or off, 2.x models); a partial
+update keeps the others. A clip blocked for its soundtrack fails with `error_kind: "audio_copyright"`. Clients call `estimate_video` and show the cost before
 sending; the relay refuses (`error`) when the clip would pass `video.daily_cap_usd` for the day.
 While Replicate works the stream sends `progress` events (`{status, elapsed}`). The finished MP4 is
 downloaded to the relay at once (Replicate's link expires) and listed in the reply's `videos`;

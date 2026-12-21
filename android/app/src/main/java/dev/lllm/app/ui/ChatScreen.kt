@@ -202,7 +202,8 @@ fun ChatScreen(state: UiState, vm: AppController) {
                 when {
                     m.isUser -> UserMessage(m, session.id, vm) { viewing = it }
                     m.isTool -> {}
-                    else -> AssistantMessage(m, streaming, results, state.liveOutput, session.id, vm, { viewing = it }) {
+                    else -> AssistantMessage(m, streaming, results, state.liveOutput, session.id, vm,
+                                             !state.generating && i == state.messages.lastIndex, { viewing = it }) {
                         playing = it
                     }
                 }
@@ -309,6 +310,7 @@ fun ChatScreen(state: UiState, vm: AppController) {
     if (videoSettings && estimate != null) {
         var resolution by remember { mutableStateOf(estimate.resolution) }
         var duration by remember { mutableStateOf(estimate.duration) }
+        var audio by remember { mutableStateOf(estimate.audio) }
         AlertDialog(
             onDismissRequest = { videoSettings = false },
             title = { Text("Video settings") },
@@ -330,12 +332,22 @@ fun ChatScreen(state: UiState, vm: AppController) {
                             color = if (d == duration) Palette.Accent else Palette.Text,
                         )
                     }
+                    if (estimate.audio != null) {
+                        Text("Sound", color = Palette.Dim, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                        listOf(true, false).forEach { on ->
+                            Text(
+                                (if (on == audio) "● " else "○ ") + (if (on) "On" else "Off"),
+                                Modifier.fillMaxWidth().clickable { audio = on }.padding(vertical = 7.dp),
+                                color = if (on == audio) Palette.Accent else Palette.Text,
+                            )
+                        }
+                    }
                     Text("Change the model by tapping its name.", color = Palette.Dim, fontSize = 12.sp,
                          modifier = Modifier.padding(top = 8.dp))
                 }
             },
             confirmButton = {
-                TextButton(onClick = { vm.setVideoOptions(resolution, duration); videoSettings = false }) { Text("Apply") }
+                TextButton(onClick = { vm.setVideoOptions(resolution, duration, audio); videoSettings = false }) { Text("Apply") }
             },
             dismissButton = { TextButton(onClick = { videoSettings = false }) { Text("Cancel") } },
         )
@@ -593,6 +605,7 @@ private fun AssistantMessage(
     live: Map<String, String>,
     session: String,
     vm: AppController,
+    canRetry: Boolean,
     onImage: (String) -> Unit,
     onVideo: (String) -> Unit,
 ) {
@@ -636,6 +649,13 @@ private fun AssistantMessage(
             m.wallSec?.let { "%.1fs".format(it) },
         ).joinToString(" · ")
         when {
+            m.errorKind == "audio_copyright" -> Column {
+                Tail(m.error.orEmpty(), Palette.Error)
+                if (canRetry) Row {
+                    TextButton(onClick = { vm.retryVideo(silent = true) }) { Text("Try without sound", fontSize = 13.sp) }
+                    TextButton(onClick = { vm.retryVideo(silent = false) }) { Text("Try again", fontSize = 13.sp) }
+                }
+            }
             note != null -> Tail(note.first, note.second)
             stats.isNotEmpty() && !streaming -> Tail(stats, Palette.Dim)
         }
@@ -1071,7 +1091,8 @@ private fun PromptBar(
                 val estimate = state.videoEstimate
                 if (videoSession && estimate != null) {
                     Text(
-                        " · ${estimate.resolution} · ${estimate.duration}s · ~$" + "%.2f".format(estimate.costUsd),
+                        " · ${estimate.resolution} · ${estimate.duration}s" +
+                            (when (estimate.audio) { true -> " · sound"; false -> " · silent"; null -> "" }) + " · ~$" + "%.2f".format(estimate.costUsd),
                         Modifier.clickable(enabled = state.connected && !state.generating) { onVideoSettings() }
                             .padding(vertical = 5.dp),
                         color = Palette.Accent, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1,

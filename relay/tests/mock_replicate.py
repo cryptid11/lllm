@@ -2,7 +2,7 @@
 """A fake Replicate API (predictions, files, output download) for testing video sessions.
 
 A prediction is "starting", then "processing", then "succeeded" on the third poll. Prompts
-containing "boom" fail, "slow" never finish. GET /test/state shows what was received.
+containing "boom" fail, "slow" never finish, "song" fail on the soundtrack unless sound is off. GET /test/state shows what was received.
 
     python3 mock_replicate.py PORT TOKEN
 """
@@ -64,6 +64,9 @@ class Handler(BaseHTTPRequestHandler):
                 if p["status"] not in ("canceled",):
                     if "boom" in prompt:
                         p.update(status="failed", error="simulated failure")
+                    elif "song" in prompt and p["input"].get("generate_audio") is not False:
+                        p.update(status="failed", error="Prediction failed: Exception: The request failed because the "
+                                 "output audio may be related to copyright restrictions. Request id: 02 (request ID: cgt-1-ab)")
                     elif "slow" in prompt:
                         p["status"] = "processing"
                     else:

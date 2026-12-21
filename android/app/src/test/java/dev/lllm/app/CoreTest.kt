@@ -96,6 +96,8 @@ class CoreTest {
                {"model": "2.0-mini", "resolution": "480p", "duration": 5, "cost_usd": 0.2, "allowed": true}}"""))
         assertEquals(false, several.picturesOk)
         assertEquals("2.0-mini", several.alternative?.model)
+        assertNull(several.audio)
+        assertEquals(false, dev.lllm.app.relay.VideoEstimate.from(JSONObject("""{"audio": false}""")).audio)
         val m = ChatMessage.from(JSONObject("""{"role": "assistant", "content": "", "videos": ["vid-1.mp4"]}"""))
         assertEquals(listOf("vid-1.mp4"), m.videos)
     }
