@@ -27,7 +27,7 @@ message that belongs to that request. Requests may be pipelined; replies can arr
 | `chat`           | `session`, `text`, `images?` (image/video sessions: a list of `{data: base64}` or `{ref: name}`) | streamed events (below) |
 | `cancel`         | `target` (a `chat` request id on this connection) or `session` (works from any connection) | `{cancelled: bool}` |
 | `approve`        | `session`, `call_id`, `decision` (`allow`, `allow_session`, `deny`), `note?` | `{ok}`        |
-| `estimate_video` | `session` (a video session)                               | `{model, resolution, duration, rate_usd, cost_usd, spent_today_usd, daily_cap_usd, allowed, resolutions}` |
+| `estimate_video` | `session` (a video session), `pictures?` (how many are attached) | `{model, resolution, duration, rate_usd, cost_usd, spent_today_usd, daily_cap_usd, allowed, resolutions, max_pictures, pictures_ok, alternative}`; `alternative` is the cheapest model that takes them when `pictures_ok` is false |
 | `get_file`       | `session`, `name` (from a message's `videos`), `offset?`  | `{name, size, offset, data: base64}` (at most 1 MB per call) |
 | `get_image`      | `session`, `image` (a name from a message's `images`)     | `{image, mime, data: base64}`    |
 | `list_dirs`      | `path?` (default: home)                                   | `{path, parent, dirs: [str]}`    |

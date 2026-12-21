@@ -39,6 +39,11 @@ data class VideoEstimate(
     val allowed: Boolean,
     /** Resolutions the model offers. */
     val resolutions: List<String>,
+    /** The model takes as many pictures as are attached. */
+    val picturesOk: Boolean = true,
+    val maxPictures: Int = 1,
+    /** If not: the cheapest model that does. */
+    val alternative: VideoAlternative? = null,
 ) {
     companion object {
         fun from(o: JSONObject) = VideoEstimate(
@@ -50,9 +55,23 @@ data class VideoEstimate(
             dailyCapUsd = o.optDouble("daily_cap_usd"),
             allowed = o.optBoolean("allowed"),
             resolutions = o.optJSONArray("resolutions")?.strings().orEmpty(),
+            picturesOk = o.optBoolean("pictures_ok", true),
+            maxPictures = o.optInt("max_pictures", 1),
+            alternative = o.optJSONObject("alternative")?.let {
+                VideoAlternative(it.optString("model"), it.optString("resolution"), it.optInt("duration"),
+                                 it.optDouble("cost_usd"), it.optBoolean("allowed"))
+            },
         )
     }
 }
+
+data class VideoAlternative(
+    val model: String,
+    val resolution: String,
+    val duration: Int,
+    val costUsd: Double,
+    val allowed: Boolean,
+)
 
 /** A folder on the server and its subfolders. */
 data class FolderListing(val path: String, val parent: String?, val dirs: List<String>) {

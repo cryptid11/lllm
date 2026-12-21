@@ -124,6 +124,28 @@ class VideoEngineTest(unittest.TestCase):
         ten = two * 5
         self.assertIn("at most 9 reference", self.chat(s["id"], "ten", ten)[-1]["error"])
 
+    def test_estimate_offers_a_model_for_several_pictures(self):
+        s = self.session()
+        estimate = lambda **f: self.client.call("estimate_video", session=s["id"], **f)["data"]  # noqa: E731
+        self.assertEqual((estimate()["pictures_ok"], estimate(pictures=1)["pictures_ok"]), (True, True))
+        est = estimate(pictures=3)
+        self.assertEqual((est["pictures_ok"], est["max_pictures"], est["model"]), (False, 1, "1-pro-fast"))
+        self.assertEqual(est["alternative"], {"model": "2.0-mini", "resolution": "480p", "duration": 5,
+                                              "cost_usd": 0.2, "allowed": True})
+        twelve = estimate(pictures=12)["alternative"]  # the 2.0 models stop at 9; 2.6-flash has no 480p
+        self.assertEqual((twelve["model"], twelve["resolution"]), ("2.6-flash", "720p"))
+        self.assertIsNone(estimate(pictures=31)["alternative"])
+        self.client.call("update_session", session=s["id"], options={"resolution": "1080p", "duration": 5})
+        self.assertEqual(estimate(pictures=3)["alternative"]["resolution"], "480p")  # 2.0-mini has no 1080p
+
+    def test_changing_model_keeps_a_resolution_it_offers(self):
+        s = self.session()
+        changed = self.client.call("update_session", session=s["id"], model="2.6-flash")["data"]["session"]
+        self.assertEqual(changed["options"], {"resolution": "720p", "duration": 5})
+        self.assertAlmostEqual(self.client.call("estimate_video", session=s["id"])["data"]["cost_usd"], 0.5075)
+        details = self.client.call("list_models", provider="video")["data"]["details"]
+        self.assertEqual((details["2.0-mini"]["max_pictures"], details["1-lite"]["max_pictures"]), (9, 1))
+
     def test_daily_cap_counts_spend_and_refunds_failures(self):
         s = self.session()
         self.client.call("update_session", session=s["id"], options={"resolution": "1080p", "duration": 10})  # $0.60

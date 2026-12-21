@@ -1792,7 +1792,9 @@ class Engine:
         if provider == "image":
             return {"provider": "image", "models": list(self.image_cfg.get("models") or {})}
         if provider == "video":
-            return {"provider": "video", "models": list(VIDEO_MODELS)}
+            details = {m: {"resolution": self._video_resolutions(m)[0], "max_pictures": max(1, VIDEO_REFERENCES.get(m, 0)),
+                           "rate_usd": video_rate(m, self._video_resolutions(m)[0])} for m in VIDEO_MODELS}
+            return {"provider": "video", "models": list(VIDEO_MODELS), "details": details}
         if provider == "opencode" or (provider is None and self.uses_opencode):
             return self.opencode.list_models()
         p = self.provider(provider)
@@ -1875,6 +1877,12 @@ class Engine:
                 if key == "allowed_tools" and not (isinstance(value, list) and all(isinstance(t, str) for t in value)):
                     raise RelayError("allowed_tools must be a list of tool names")
                 session[key] = value
+            if "model" in changes and session.get("engine") == "video" and session["model"] in VIDEO_MODELS:
+                # Models offer different resolutions: move to one this model has (its cheapest).
+                options = session.get("options") or {}
+                offered = self._video_resolutions(session["model"])
+                if options.get("resolution") not in offered:
+                    session["options"] = {**options, "resolution": offered[0]}
             # Renaming or archiving is not activity: keep the session's place in the list.
             self.store.save(session, touch=False)
         return session
@@ -2337,8 +2345,28 @@ class Engine:
             pass
         return round(total, 4)
 
-    def video_estimate(self, sid):
-        """What the next clip of this session would cost, and whether the daily cap allows it."""
+    @staticmethod
+    def _video_resolutions(model):
+        return [r for r, rate in zip(RESOLUTIONS, VIDEO_MODELS[model][1:]) if rate is not None]
+
+    def _video_alternative(self, model, resolution, duration, pictures):
+        """The cheapest other model that takes this many pictures, as (model, resolution, cost)."""
+        options = []
+        for other in VIDEO_MODELS:
+            if other != model and VIDEO_REFERENCES.get(other, 0) >= pictures:
+                offered = self._video_resolutions(other)
+                res = resolution if resolution in offered else offered[0]
+                options.append((round(video_rate(other, res) * duration, 4), other, res))
+        if not options:
+            return None
+        cost, other, res = min(options)
+        return other, res, cost
+
+    def video_estimate(self, sid, pictures=0):
+        """What the next clip of this session would cost, and whether the daily cap allows it.
+
+        With `pictures` attached, `pictures_ok` says whether the model takes that many; if not,
+        `alternative` is the cheapest model that does, so clients can offer it before sending."""
         session = self.store.load(sid)
         if session.get("engine") != "video":
             raise RelayError("not a video session")
@@ -2349,8 +2377,13 @@ class Engine:
             raise RelayError("duration must be 1 to 30 seconds")
         rate = video_rate(model, resolution)
         cost, spent, cap = round(rate * duration, 4), self.spent_today(), float(self.video_cfg.get("daily_cap_usd", 0))
-        offered = [r for r, x in zip(RESOLUTIONS, VIDEO_MODELS[model][1:]) if x is not None]
-        return {"model": model, "resolution": resolution, "duration": duration, "rate_usd": rate, "cost_usd": cost,
+        offered = self._video_resolutions(model)
+        pictures = pictures if isinstance(pictures, int) and pictures > 0 else 0
+        most = max(1, VIDEO_REFERENCES.get(model, 0))
+        other = self._video_alternative(model, resolution, duration, pictures) if pictures > most else None
+        alternative = other and {"model": other[0], "resolution": other[1], "duration": duration, "cost_usd": other[2],
+                                 "allowed": spent + other[2] <= cap + 1e-9}
+        return {"max_pictures": most, "pictures_ok": pictures <= most, "alternative": alternative, "model": model, "resolution": resolution, "duration": duration, "rate_usd": rate, "cost_usd": cost,
                 "spent_today_usd": spent, "daily_cap_usd": cap, "allowed": spent + cost <= cap + 1e-9,
                 "resolutions": offered}
 
@@ -2923,7 +2956,7 @@ class Server:
         return {"ok": True}
 
     def op_estimate_video(self, rid, req):
-        return self.engine.video_estimate(req.get("session"))
+        return self.engine.video_estimate(req.get("session"), req.get("pictures"))
 
     def op_get_file(self, rid, req):
         return self.engine.get_file(req.get("session"), req.get("name"), req.get("offset") or 0)

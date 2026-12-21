@@ -7,6 +7,7 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
+@supports (height: 100dvh) { body { height: 100dvh; } }
 body {
   margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--mono);
   display: flex; flex-direction: column; overflow: hidden; -webkit-text-size-adjust: 100%;
@@ -123,3 +124,12 @@ textarea { flex: 1; background: none; border: 0; outline: none; resize: none; pa
 .modal.full .media { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
 .modal.full .media img, .modal.full .media video { max-height: 100%; object-fit: contain; }
 .folder { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 8px 0; color: var(--text); }
+.meta .model { color: var(--text); }
+/* Touch screens: iOS zooms into fields under 16px, and small labels are hard to tap. */
+@media (pointer: coarse) {
+  textarea, input[type=text] { font-size: 16px; }
+  .meta { font-size: 13px; }
+  .meta button { padding: 9px 0; }
+  .modal .btns .btn { padding: 11px 16px; }
+}
+@media (max-width: 480px) { .modal .btns { flex-direction: column-reverse; } }

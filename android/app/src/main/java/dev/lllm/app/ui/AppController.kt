@@ -380,8 +380,30 @@ class AppController(private val app: Application) {
 
     /** Every clip costs money: show its price first ([videoPrompt]), send only after [confirmVideo]. */
     private fun requestVideo(sessionId: String, text: String) = withClient { c ->
-        val estimate = VideoEstimate.from(c.call("estimate_video", mapOf("session" to sessionId)))
+        val estimate = estimateWithPictures(c, sessionId)
         _state.update { it.copy(videoEstimate = estimate, videoPrompt = text) }
+    }
+
+    private suspend fun estimateWithPictures(c: RelayClient, sessionId: String) = VideoEstimate.from(
+        c.call("estimate_video", mapOf("session" to sessionId, "pictures" to s.attachments.size))
+    )
+
+    /** More pictures than the model takes: switch to the model that takes them, or keep the first ones. */
+    fun settlePictures(switchModel: Boolean) = withClient { c ->
+        val id = s.session?.id ?: return@withClient
+        val estimate = s.videoEstimate ?: return@withClient
+        if (switchModel) {
+            val other = estimate.alternative ?: return@withClient
+            val options = mapOf("resolution" to other.resolution, "duration" to other.duration)
+            val detail = SessionDetail.from(
+                c.call("update_session", mapOf("session" to id, "model" to other.model, "options" to options))
+            )
+            _state.update { it.copy(session = detail) }
+        } else {
+            _state.update { it.copy(attachments = it.attachments.take(estimate.maxPictures)) }
+        }
+        val updated = estimateWithPictures(c, id)
+        _state.update { it.copy(videoEstimate = updated) }
     }
 
     fun confirmVideo(): Boolean {

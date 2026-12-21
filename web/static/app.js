@@ -59,7 +59,7 @@
     n.textContent = msg;
     n.hidden = false;
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => { n.hidden = true; }, 5000);
+    noticeTimer = setTimeout(() => { n.hidden = true; }, Math.max(5000, String(msg).length * 80));
   }
   $("notice").onclick = () => { $("notice").hidden = true; };
   const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { notice(e.message); } };
@@ -289,7 +289,7 @@
     w.append(el("b", "", "✻ Welcome to lllm"), document.createElement("br"));
     w.append(`  ${d.provider} · ${d.model}`, document.createElement("br"));
     if (d.engine === "image") w.append("  images · describe a picture, or attach one (+) to edit it");
-    else if (d.engine === "video") w.append("  videos · describe a clip, optionally with a first frame (+); each clip costs money");
+    else if (d.engine === "video") w.append("  videos · describe a clip, optionally with pictures (+); each clip costs money");
     else if (d.agent) w.append(`  ${engineName(d.engine)} agent · ${d.permission_mode} · ${d.cwd}`);
     else w.append("  chat only");
     nodes.push(w);
@@ -389,7 +389,9 @@
     const n = S.attachments.length;
     att.hidden = !(media && n);
     if (n) {
-      const label = d.engine === "video" ? (n === 1 ? "first frame" : `${n} reference pictures`)
+      const most = (S.estimate && S.estimate.max_pictures) || 1;
+      const label = d.engine === "video" ? (n === 1 ? "first frame" : n <= most ? `${n} reference pictures`
+        : `${n} pictures · ${d.model} uses only ${most}, you can switch when sending`)
         : (n === 1 ? "edit this image" : `combine ${n} images`);
       const items = S.attachments.map((a, i) => {
         const box = el("span", "thumb");
@@ -415,7 +417,8 @@
 
     const meta = $("meta");
     const grow = el("div", "grow");
-    const model = el("button", "", d.model);
+    const model = el("button", "model", d.model + " ▾");
+    model.title = "Change model";
     model.onclick = guard(pickModel);
     grow.append(model);
     if (d.engine === "video" && S.estimate) {
@@ -554,21 +557,52 @@
   }
 
   // ---------------------------------------------------------------- sending and streaming
+  /** Price of the next clip, after settling what to do if the model can't take that many pictures.
+   *  Returns the accepted estimate, or null. Nothing typed or attached is cleared before that. */
+  async function confirmVideo(d) {
+    const check = () => rpc("estimate_video", { session: d.id, pictures: S.attachments.length });
+    let e = await check();
+    if (!e.pictures_ok) {
+      const alt = e.alternative;
+      const uses = e.max_pictures === 1 ? "only one picture, as the first frame" : `at most ${e.max_pictures} pictures`;
+      const buttons = [["Cancel", false, "o"], [e.max_pictures === 1 ? `Keep only the first · ${money(e.cost_usd)}`
+        : `Keep the first ${e.max_pictures} · ${money(e.cost_usd)}`, "first", "o"]];
+      if (alt && alt.allowed) buttons.push([`Switch to ${alt.model} · ${money(alt.cost_usd)}`, "switch", ""]);
+      const choice = await modal(`${S.attachments.length} pictures`, el("div", "",
+        `${e.model} uses ${uses}.` + (alt ? `\n\n${alt.model} can combine all of them. A ${alt.duration} s clip at ${alt.resolution} ` +
+          `costs ${money(alt.cost_usd)} instead of ${money(e.cost_usd)}` + (alt.allowed ? "." : ", which is over what is left of today's budget.")
+          : "\n\nNo model takes that many.")), buttons);
+      if (!choice) return null;
+      if (choice === "first") S.attachments = S.attachments.slice(0, e.max_pictures);
+      else applyUpdate(await rpc("update_session", { session: d.id, model: alt.model,
+        options: { resolution: alt.resolution, duration: alt.duration } }));
+      e = await check();
+    }
+    S.estimate = e;
+    renderFooter();
+    const over = S.info.engine === "guest" ? "\n\nTry again tomorrow, or pick a cheaper model, resolution or length."
+      : "\n\nRaise video.daily_cap_usd in the relay config, or pick a cheaper model, resolution or length.";
+    const n = S.attachments.length;
+    const pictures = n > 1 ? `, using ${n} pictures` : n === 1 ? ", starting from your picture" : "";
+    const ok = await modal(e.allowed ? "Generate this video?" : "Daily video budget reached",
+      el("div", "", `About ${money(e.cost_usd)}: ${e.duration} s at ${e.resolution} with ${e.model}${pictures}.\n` +
+        `Today: ${money(e.spent_today_usd)} of ${money(e.daily_cap_usd)}.` + (e.allowed ? "" : over)),
+      e.allowed ? [["Cancel", false, "o"], [`Generate · ${money(e.cost_usd)}`, true, ""]] : [["Close", false, "o"]]);
+    return ok ? e : null;
+  }
+
+  /** Puts a refused message back in the box, unless something new was typed meanwhile. */
+  function restoreDraft(draft) {
+    if (!$("input").value) { $("input").value = draft.text; autosize(); }
+    if (!S.attachments.length) S.attachments = draft.attachments;
+  }
+
   async function submit() {
     const d = S.session;
     const text = $("input").value.trim();
     if (!d || !text || S.generatingSince) return;
-    if (d.engine === "video") {
-      const e = await rpc("estimate_video", { session: d.id });
-      S.estimate = e;
-      renderFooter();
-      const ok = await modal(e.allowed ? "Generate this video?" : "Daily video budget reached",
-        el("div", "", `About ${money(e.cost_usd)}: ${e.duration} s at ${e.resolution} with ${e.model}.\n` +
-          `Today: ${money(e.spent_today_usd)} of ${money(e.daily_cap_usd)}.` +
-          (e.allowed ? "" : "\n\nRaise video.daily_cap_usd in the relay config, or pick a cheaper model, resolution or length.")),
-        e.allowed ? [["Cancel", false, "o"], [`Generate · ${money(e.cost_usd)}`, true, ""]] : [["Close", false, "o"]]);
-      if (!ok) return;
-    }
+    if (d.engine === "video" && !await confirmVideo(d)) return;
+    const draft = { text, attachments: S.attachments };
     const images = S.attachments.map((a) => (a.ref ? { ref: a.ref } : { data: a.data }));
     S.attachments = [];
     $("input").value = "";
@@ -586,15 +620,16 @@
       S.ours = false;
       S.generatingSince = null;
       S.messages = S.messages.slice(0, -2);
+      restoreDraft(draft);
       renderChat();
       throw e;
     }
-    stream(d.id, seq);
+    stream(d.id, seq, draft);
   }
 
   const reply = () => { for (let i = S.messages.length - 1; i >= 0; i--) if (S.messages[i].role === "assistant") return S.messages[i]; return null; };
 
-  async function stream(sid, seq) {
+  async function stream(sid, seq, draft) {
     let finished = false, failures = 0;
     while (!finished && S.session && S.session.id === sid) {
       let batch;
@@ -631,7 +666,8 @@
           case "form_resolved": if (S.pendingForm && S.pendingForm.id === ev.form_id) S.pendingForm = null; break;
           case "turn": S.messages.push({ role: "assistant", content: "", partial: true }); break;
           case "progress": S.videoStatus = ev.status; break;
-          case "error": notice(ev.error); finished = true; break;
+          // Refused before starting: nothing was saved on the server, so give the message back.
+          case "error": notice(ev.error); if (S.session && S.session.id === sid) restoreDraft(draft); finished = true; break;
           case "end": finished = true; if (ev.status === "error" && ev.error) notice(ev.error); break;
         }
       }
@@ -671,13 +707,16 @@
   async function pickModel() {
     const d = S.session;
     const provider = d.provider;
-    const models = (await rpc("list_models", provider ? { provider } : {})).models;
+    const { models, details } = await rpc("list_models", provider ? { provider } : {});
     const body = el("div");
     let chosen = null;
     const p = new Promise((res) => {
       models.forEach((name) => {
         const b = el("button", "choice" + (name === d.model ? " on" : ""));
         b.append(el("span", "s", name === d.model ? "● " : "○ "), name);
+        const info = details && details[name];
+        if (info) b.append(el("small", "", `${money(info.rate_usd * 5)} for 5 s at ${info.resolution} · ` +
+          (info.max_pictures > 1 ? `up to ${info.max_pictures} pictures` : "one picture")));
         b.onclick = () => { chosen = name; $("modal").hidden = true; res(); };
         body.append(b);
       });
@@ -806,10 +845,12 @@
   $("file").onchange = guard(async () => {
     const files = [...$("file").files];
     $("file").value = "";
+    const failed = [];
     for (const f of files) {
-      S.attachments.push(await shrink(f));
+      try { S.attachments.push(await shrink(f)); } catch (_) { failed.push(f.name || "a picture"); }
       renderFooter();
     }
+    if (failed.length) notice("Cannot read " + failed.join(", "));
   });
 
   // ---------------------------------------------------------------- wiring
@@ -839,6 +880,14 @@
     history.pushState({ session: d.id }, "");
     await openSession(d.id, false);
   });
+  // iOS keeps the page's height when the keyboard opens, which would hide the message box behind it.
+  if (window.visualViewport) {
+    visualViewport.addEventListener("resize", () => {
+      if (visualViewport.scale > 1.01) return; // pinch zoom, not the keyboard
+      document.body.style.height = visualViewport.height + "px";
+      scrollTo(0, 0);
+    });
+  }
   setInterval(() => { if (S.generatingSince && S.session) renderChat(); }, 1000);
   setInterval(() => { if (!S.session) loadSessions().catch(() => {}); }, 20000);
 

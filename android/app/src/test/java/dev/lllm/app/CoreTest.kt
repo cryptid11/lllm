@@ -90,6 +90,12 @@ class CoreTest {
         assertEquals(0.075, e.costUsd, 1e-9)
         assertEquals(listOf("480p", "720p"), e.resolutions)
         assertTrue(e.allowed)
+        assertTrue(e.picturesOk) // older relays do not send it
+        val several = dev.lllm.app.relay.VideoEstimate.from(JSONObject(
+            """{"model": "1-pro-fast", "pictures_ok": false, "max_pictures": 1, "alternative":
+               {"model": "2.0-mini", "resolution": "480p", "duration": 5, "cost_usd": 0.2, "allowed": true}}"""))
+        assertEquals(false, several.picturesOk)
+        assertEquals("2.0-mini", several.alternative?.model)
         val m = ChatMessage.from(JSONObject("""{"role": "assistant", "content": "", "videos": ["vid-1.mp4"]}"""))
         assertEquals(listOf("vid-1.mp4"), m.videos)
     }

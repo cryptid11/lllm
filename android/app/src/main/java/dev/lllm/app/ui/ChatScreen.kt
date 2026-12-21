@@ -254,8 +254,38 @@ fun ChatScreen(state: UiState, vm: AppController) {
 
     val estimate = state.videoEstimate
     if (state.videoPrompt != null && estimate != null) {
-        val money = { usd: Double -> "$" + "%.2f".format(usd) }
-        AlertDialog(
+        val money = { usd: Double -> "$" + (if (usd < 0.1) "%.3f" else "%.2f").format(usd) }
+        val other = estimate.alternative
+        if (!estimate.picturesOk) AlertDialog(
+            onDismissRequest = { vm.dismissVideoPrompt() },
+            title = { Text("${state.attachments.size} pictures") },
+            text = {
+                val uses = if (estimate.maxPictures == 1) "only one picture, as the first frame"
+                    else "at most ${estimate.maxPictures} pictures"
+                val offer = when {
+                    other == null -> "No model takes that many."
+                    other.allowed -> "${other.model} can combine all of them. A ${other.duration} s clip at " +
+                        "${other.resolution} costs ${money(other.costUsd)} instead of ${money(estimate.costUsd)}."
+                    else -> "${other.model} can combine all of them, but at ${money(other.costUsd)} it is over " +
+                        "what is left of today's budget."
+                }
+                Text("${estimate.model} uses $uses.\n\n$offer", fontSize = 14.sp)
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    if (other?.allowed == true) {
+                        TextButton(onClick = { vm.settlePictures(switchModel = true) }) {
+                            Text("Switch to ${other.model} · ${money(other.costUsd)}")
+                        }
+                    }
+                    TextButton(onClick = { vm.settlePictures(switchModel = false) }) {
+                        Text((if (estimate.maxPictures == 1) "Keep only the first" else "Keep the first ${estimate.maxPictures}") +
+                            " · ${money(estimate.costUsd)}")
+                    }
+                    TextButton(onClick = { vm.dismissVideoPrompt() }) { Text("Cancel") }
+                }
+            },
+        ) else AlertDialog(
             onDismissRequest = { vm.dismissVideoPrompt() },
             title = { Text(if (estimate.allowed) "Generate this video?" else "Daily video budget reached") },
             text = {
@@ -401,7 +431,7 @@ private fun Welcome(state: UiState) {
         if (session.engine == "image") {
             Text("  images · describe a picture, or attach one (+) to edit it", color = Palette.Dim, fontSize = 12.sp)
         } else if (session.engine == "video") {
-            Text("  videos · describe a clip, optionally with a first frame (+); each clip costs money",
+            Text("  videos · describe a clip, optionally with pictures (+); each clip costs money",
                  color = Palette.Dim, fontSize = 12.sp)
         } else if (session.agent) {
             val engine = when (session.engine) {
