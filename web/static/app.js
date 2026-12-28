@@ -892,17 +892,21 @@
       b.onclick = guard(() => selectPage(p.id));
       return b;
     }));
-    const add = el("button", "", "+ Material");
-    add.onclick = guard(async () => {
-      const title = prompt("Title of the material (a chapter, an article…)");
-      if (!title || !title.trim()) return;
-      await learnFlush();
-      const p = await learnCall(`subjects/${L.s.id}/pages`, "POST", { title, text: "", key: learnKey() });
-      if (!lpage(p.id)) L.s.pages.push(p);
-      await selectPage(p.id);
-    });
-    chips.append(add);
+    const on = chips.querySelector(".on");
+    if (on) { // keep the open page's chip on screen
+      const row = chips.getBoundingClientRect(), chip = on.getBoundingClientRect();
+      if (chip.left < row.left || chip.right > row.right) chips.scrollLeft += chip.left - row.left - 12;
+    }
     learnStatus();
+  }
+
+  async function addMaterial() {
+    const title = prompt("Title of the material (a chapter, an article…)");
+    if (!title || !title.trim()) return;
+    await learnFlush();
+    const p = await learnCall(`subjects/${L.s.id}/pages`, "POST", { title, text: "", key: learnKey() });
+    if (!lpage(p.id)) L.s.pages.push(p);
+    await selectPage(p.id);
   }
 
   function learnStatus(error) {
@@ -913,7 +917,9 @@
       : el("span", "grow", (L.saving ? "saving…" : L.dirty ? "editing…" : "saved") + ` · ${L.ta.value.length.toLocaleString()} / 240,000`);
     const history = el("button", "", "History");
     history.onclick = guard(learnHistory);
-    bar.replaceChildren(state, history);
+    const add = el("button", "", "+ Material");
+    add.onclick = guard(addMaterial);
+    bar.replaceChildren(state, history, add);
     if (p.kind === "material") {
       const rename = el("button", "", "Rename");
       rename.onclick = guard(async () => {
