@@ -12,6 +12,11 @@
   // ---------------------------------------------------------------- token
   // In the URL fragment (#t=...), which browsers never send; we send it on every API call.
   // #s=<session id> opens that session (a bookmarkable chat).
+  // #t=...&learn=1 is a Learn-only link (Fastlearn's kind): it opens only the Learn tab.
+  const LEARN_ONLY = (() => {
+    const on = /(?:^|[#&])learn=1(?:&|$)/.test(location.hash);
+    try { if (on) sessionStorage.setItem("lllm_learn", "1"); return on || sessionStorage.getItem("lllm_learn") === "1"; } catch (_) { return on; }
+  })();
   const START = (/(?:^|[#&])s=([A-Za-z0-9_-]{1,64})(?:&|$)/.exec(location.hash) || [])[1] || null;
   function readToken() {
     const m = /(?:^|[#&])t=([0-9a-fA-F]{64})(?:&|$)/.exec(location.hash);
@@ -78,7 +83,7 @@
     return Math.floor(s / 86400) + "d ago";
   }
   const money = (x) => "$" + Number(x || 0).toFixed(Number(x || 0) < 0.1 ? 3 : 2);
-  const engineName = (e) => ({ opencode: "OpenCode", pi: "Pi", image: "Images", video: "Videos", videomaker: "Videomaker", builtin: "Chat" })[e] || "Built-in";
+  const engineName = (e) => ({ opencode: "OpenCode", pi: "Pi", image: "Images", video: "Videos", videomaker: "Videomaker", learn: "Learn", builtin: "Chat" })[e] || "Built-in";
 
   function inline(text, into) {
     const re = /\*\*([^*]+)\*\*|`([^`]+)`/g;
@@ -142,15 +147,17 @@
     return home === S.tab;
   };
 
+  const tabList = () => [...((S.info && S.info.engines) || []), ...(S.info && S.info.learn && !LEARN_ONLY ? ["learn"] : [])];
+
   function renderTabs() {
     const tabs = $("tabs");
-    const engines = (S.info && S.info.engines) || [];
+    const engines = tabList();
     tabs.hidden = engines.length < 2 || !!S.session;
     tabs.replaceChildren(...engines.map((e) => {
       const b = el("button", e === S.tab ? "on" : "", engineName(e));
       // Videomaker is one ongoing conversation, so its tab opens it directly.
       if (e === "videomaker") { b.onclick = guard(() => openSession(e)); return b; }
-      b.onclick = () => { S.tab = e; try { localStorage.setItem("lllm_tab", e); } catch (_) {} renderList(); };
+      b.onclick = () => { S.tab = e; try { localStorage.setItem("lllm_tab", e); } catch (_) {} showList(); };
       return b;
     }));
   }
@@ -158,6 +165,7 @@
   function renderList() {
     renderTabs();
     const list = $("list");
+    if (S.tab === "learn") return renderSubjects(list);
     const shown = S.sessions.filter((s) => inTab(s) && !!s.archived === S.showArchived);
     const archived = S.sessions.filter((s) => inTab(s) && s.archived).length;
     $("archived").hidden = !S.showArchived && archived === 0;
@@ -195,6 +203,7 @@
   }
 
   async function loadSessions() {
+    if (S.tab === "learn") return loadSubjects();
     const data = await rpc("list_sessions");
     S.sessions = data.sessions || [];
     if (data.warning) notice(data.warning);
@@ -209,9 +218,11 @@
     $("list").hidden = false;
     $("chat").hidden = true;
     $("footer").hidden = true;
+    $("learnview").hidden = true;
     $("back").hidden = !S.showArchived;
     $("new").hidden = S.showArchived;
-    setState(`${S.info.host} · ${S.info.engine}`, "ok");
+    $("new").textContent = S.tab === "learn" ? "+ New subject" : "+ New session";
+    setState(LEARN_ONLY ? "Learn" : `${S.info.host} · ${S.info.engine}`, "ok");
     renderList();
     loadSessions().catch((e) => notice(e.message));
   }
@@ -764,6 +775,301 @@
     if (S.session && S.session.id === sid) await reload(sid).catch((e) => notice(e.message));
   }
 
+  // ---------------------------------------------------------------- learn
+  // Subjects with text pages that Fastlearn also reads and writes (docs/LEARN.md). A page saves
+  // as you type; changes from elsewhere arrive by long-polling and are merged into the box.
+  const L = { s: null, page: "notes", base: {}, dirty: false, saving: null, conflict: false, timer: 0, gen: 0, ta: null };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const learnKey = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36));
+  async function learnApi(path, method = "GET", body) {
+    const r = await fetch("/api/learn/" + path, { method, headers: { ...AUTH, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) throw new Error("This link is not valid (or was revoked).");
+    return { status: r.status, body: j };
+  }
+  async function learnCall(path, method, body) {
+    const r = await learnApi(path, method, body);
+    if (r.status >= 400) throw new Error(r.body.error || "HTTP " + r.status);
+    return r.body;
+  }
+  const lpage = (id) => L.s && L.s.pages.find((p) => p.id === id);
+
+  async function loadSubjects() {
+    S.subjects = (await learnCall("subjects")).subjects;
+    if (!S.session && !L.s) renderList();
+  }
+
+  function renderSubjects(list) {
+    $("archived").hidden = true;
+    const subjects = S.subjects || [];
+    if (!subjects.length) {
+      list.replaceChildren(el("div", "empty", "No subjects yet. Fastlearn's subjects appear here once it is connected, or start one with + New subject."));
+      return;
+    }
+    list.replaceChildren(...subjects.map((s) => {
+      const row = el("div", "row");
+      const main = el("div", "main");
+      main.append(el("div", "t", s.name));
+      main.onclick = guard(() => openSubject(s.id));
+      const acts = el("div", "acts");
+      const act = (label, title, fn) => { const b = el("button", "", label); b.title = title; b.onclick = guard(fn); acts.append(b); };
+      act("✎", "Rename", async () => {
+        const name = prompt("Rename subject", s.name);
+        if (name && name.trim()) { await learnCall(`subjects/${s.id}`, "PUT", { name }); await loadSubjects(); }
+      });
+      act("✕", "Delete", async () => {
+        if (!confirm(`Delete "${s.name}" with all its notes and material? This cannot be undone.`)) return;
+        await learnCall(`subjects/${s.id}`, "DELETE");
+        await loadSubjects();
+      });
+      row.append(main, acts);
+      return row;
+    }));
+  }
+
+  async function newSubject() {
+    const name = prompt("Name of the new subject");
+    if (!name || !name.trim()) return;
+    const s = await learnCall("subjects", "POST", { name, key: learnKey() });
+    await openSubject(s.id);
+  }
+
+  async function openSubject(id, push = true) {
+    if (push) history.pushState({ subject: id }, "");
+    const s = await learnCall(`subjects/${encodeURIComponent(id)}`);
+    Object.assign(L, { s, page: "notes", base: {}, dirty: false, saving: null, conflict: false, gen: L.gen + 1 });
+    s.pages.forEach((p) => { L.base[p.id] = { rev: p.rev, text: p.text }; });
+    for (const id of ["list", "tabs", "new", "archived", "chat", "footer"]) $(id).hidden = true;
+    $("back").hidden = false;
+    const v = $("learnview");
+    v.hidden = false;
+    const ta = el("textarea", "ltext");
+    ta.spellcheck = true;
+    ta.addEventListener("input", () => { L.dirty = true; learnStatus(); clearTimeout(L.timer); L.timer = setTimeout(guard(learnSave), 800); });
+    L.ta = ta;
+    v.replaceChildren(el("nav", "lpages"), el("div", "lbar"), ta);
+    selectPage("notes", true);
+    setState("live · changes from Fastlearn appear here", "ok");
+    learnPoll(L.gen);
+  }
+
+  async function closeSubject() {
+    await learnFlush().catch(() => {});
+    L.gen++;
+    L.s = null;
+    showList();
+  }
+
+  async function reloadSubject() {
+    await learnFlush();
+    const d = await learnCall(`subjects/${L.s.id}`);
+    applySubject(d);
+  }
+
+  async function selectPage(id, first) {
+    if (!first) await learnFlush();
+    const p = lpage(id) || lpage("notes");
+    L.page = p.id;
+    L.dirty = false;
+    L.conflict = false;
+    L.base[p.id] = { rev: p.rev, text: p.text };
+    L.ta.value = p.text;
+    L.ta.placeholder = { notes: "Your notes. Fastlearn adds lines here when you ask it to write something down.",
+      learning: "What Fastlearn has learned about how you are doing. It updates this after each session.",
+      about: "About you: level, goals, how you like to be taught.", material: "Paste or type material here." }[p.kind];
+    L.ta.scrollTop = 0;
+    learnChrome();
+  }
+
+  function learnChrome() {
+    if (!L.s) return;
+    $("title").textContent = L.s.name;
+    const v = $("learnview");
+    const chips = v.querySelector(".lpages");
+    chips.replaceChildren(...L.s.pages.map((p) => {
+      const b = el("button", p.id === L.page ? "on" : "", p.title);
+      b.onclick = guard(() => selectPage(p.id));
+      return b;
+    }));
+    const add = el("button", "", "+ Material");
+    add.onclick = guard(async () => {
+      const title = prompt("Title of the material (a chapter, an article…)");
+      if (!title || !title.trim()) return;
+      await learnFlush();
+      const p = await learnCall(`subjects/${L.s.id}/pages`, "POST", { title, text: "", key: learnKey() });
+      if (!lpage(p.id)) L.s.pages.push(p);
+      await selectPage(p.id);
+    });
+    chips.append(add);
+    learnStatus();
+  }
+
+  function learnStatus(error) {
+    const bar = $("learnview").querySelector(".lbar");
+    const p = lpage(L.page);
+    if (!bar || !p) return;
+    const state = error ? el("span", "grow err", error)
+      : el("span", "grow", (L.saving ? "saving…" : L.dirty ? "editing…" : "saved") + ` · ${L.ta.value.length.toLocaleString()} / 240,000`);
+    const history = el("button", "", "History");
+    history.onclick = guard(learnHistory);
+    bar.replaceChildren(state, history);
+    if (p.kind === "material") {
+      const rename = el("button", "", "Rename");
+      rename.onclick = guard(async () => {
+        const title = prompt("Title", p.title);
+        if (!title || !title.trim()) return;
+        await learnCall(`subjects/${L.s.id}/pages/${p.id}`, "PUT", { title });
+        p.title = title.trim();
+        learnChrome();
+      });
+      const del = el("button", "", "Delete");
+      del.onclick = guard(async () => {
+        if (!confirm(`Delete the material "${p.title}"?`)) return;
+        L.dirty = false;
+        await learnCall(`subjects/${L.s.id}/pages/${p.id}`, "DELETE");
+        L.s.pages = L.s.pages.filter((x) => x.id !== p.id);
+        await selectPage("notes", true);
+      });
+      bar.append(rename, del);
+    }
+  }
+
+  /** Puts text in the box without moving the cursor when what is before it did not change. */
+  function setBoxText(t) {
+    const ta = L.ta;
+    if (ta.value === t) return;
+    const focused = document.activeElement === ta, a = ta.selectionStart, b = ta.selectionEnd, top = ta.scrollTop;
+    const keep = t.startsWith(ta.value.slice(0, a));
+    ta.value = t;
+    if (focused) { if (keep) ta.setSelectionRange(a, b); else ta.setSelectionRange(t.length, t.length); }
+    ta.scrollTop = top;
+  }
+
+  /** A page as the server has it now: update the cache and, for the open page, the box. */
+  function mergeRemote(sp) {
+    const p = lpage(sp.id);
+    if (!p) return;
+    p.title = sp.title;
+    if (sp.text === undefined || sp.rev <= (L.base[sp.id] || { rev: 0 }).rev) return; // nothing new, or our own save
+    p.rev = sp.rev;
+    p.text = sp.text;
+    const base = L.base[sp.id];
+    L.base[sp.id] = { rev: sp.rev, text: sp.text };
+    if (sp.id !== L.page) return;
+    if (L.saving && L.saving.text === sp.text) return; // the save on its way: ours
+    if (!L.dirty) { setBoxText(sp.text); learnStatus(); return; }
+    // Typing here, and it changed elsewhere too.
+    if (sp.text.startsWith(base.text)) setBoxText(L.ta.value + sp.text.slice(base.text.length)); // e.g. a line from the phone
+    else { L.conflict = true; notice("This page was also changed elsewhere. Your version is kept; the other one is in History."); }
+    clearTimeout(L.timer);
+    L.timer = setTimeout(guard(learnSave), 300);
+  }
+
+  function applySubject(d) {
+    if (!L.s || d.id !== L.s.id) return;
+    L.s.name = d.name;
+    L.s.rev = d.rev;
+    const known = new Map(L.s.pages.map((p) => [p.id, p]));
+    L.s.pages = d.pages.map((sp) => known.get(sp.id) || { ...sp, text: sp.text || "" });
+    d.pages.forEach((sp) => { if (!L.base[sp.id]) L.base[sp.id] = { rev: sp.rev, text: sp.text || "" }; else mergeRemote(sp); });
+    if (!lpage(L.page)) { notice("This page was deleted elsewhere."); L.dirty = false; selectPage("notes", true); return; }
+    learnChrome();
+  }
+
+  async function learnSave() {
+    if (!L.s || L.saving || !L.dirty) return;
+    clearTimeout(L.timer);
+    const pid = L.page, sid = L.s.id, gen = L.gen, text = L.ta.value, base = L.base[pid];
+    L.saving = { text };
+    learnStatus();
+    let r;
+    try {
+      r = await learnApi(`subjects/${sid}/pages/${pid}`, "PUT", { base: base.rev, text, keep_previous: L.conflict || undefined });
+    } catch (e) {
+      L.saving = null;
+      if (gen === L.gen) { learnStatus("not saved: " + e.message + " · retrying"); L.timer = setTimeout(guard(learnSave), 3000); }
+      return;
+    }
+    L.saving = null;
+    if (gen !== L.gen) return;
+    const p = lpage(pid);
+    if (r.status === 200) {
+      L.conflict = false;
+      if (p) { p.rev = Math.max(p.rev, r.body.rev); p.text = text; }
+      L.base[pid] = { rev: r.body.rev, text };
+      if (pid === L.page) {
+        if (L.ta.value === text) L.dirty = false;
+        else L.timer = setTimeout(guard(learnSave), 300); // typed while saving
+      }
+      learnStatus();
+    } else if (r.status === 409 && r.body.page) {
+      mergeRemote(r.body.page); // takes in the other change, then saves again
+    } else if (r.status === 404) {
+      notice(r.body.error || "Gone");
+      L.dirty = false;
+      await reloadSubject().catch(() => closeSubject());
+    } else {
+      learnStatus("not saved: " + (r.body.error || "HTTP " + r.status));
+    }
+  }
+
+  async function learnFlush() {
+    while (L.saving) await sleep(100);
+    if (L.dirty) await learnSave();
+    while (L.saving) await sleep(100);
+  }
+
+  async function learnPoll(gen) {
+    let failures = 0;
+    while (L.s && gen === L.gen) {
+      let r;
+      try {
+        r = await learnApi(`subjects/${L.s.id}?since=${L.s.rev}&wait=20`);
+        failures = 0;
+      } catch (e) {
+        if (gen !== L.gen) return;
+        setState("reconnecting…", "err");
+        await sleep(Math.min(10000, 1000 * ++failures));
+        continue;
+      }
+      if (gen !== L.gen) return;
+      if (r.status === 404) { notice("This subject was deleted."); L.dirty = false; return closeSubject(); }
+      if (r.status >= 400) { setState(r.body.error || "HTTP " + r.status, "err"); await sleep(5000); continue; }
+      setState("live · changes from Fastlearn appear here", "ok");
+      if (r.body.unchanged) L.s.rev = r.body.rev;
+      else applySubject(r.body);
+    }
+  }
+
+  async function learnHistory() {
+    await learnFlush();
+    const p = lpage(L.page);
+    const { versions } = await learnCall(`subjects/${L.s.id}/pages/${p.id}/history`);
+    const body = el("div");
+    if (!versions.length) body.append(el("div", "hint", "No earlier versions yet. One is kept every couple of minutes while you type, and whenever Fastlearn changes the page."));
+    let chosen = null;
+    const picked = new Promise((resolve) => {
+      versions.forEach((v) => {
+        const b = el("button", "choice");
+        const who = (v.writer || "").startsWith("learn:") ? "Fastlearn" : "web";
+        b.append(el("span", "s", `${ago(v.at)} · ${who} · ${v.chars.toLocaleString()} chars`), document.createElement("br"),
+          (v.preview || "(empty)").slice(0, 160));
+        b.onclick = () => { chosen = v; $("modal").hidden = true; resolve(); };
+        body.append(b);
+      });
+    });
+    modal(`History · ${p.title}`, body, [["Close", false, "o"]]);
+    await picked;
+    if (!chosen || !await modal("Restore this version?", el("div", "", "The current text is kept in History, so you can go back."),
+      [["Cancel", false, "o"], ["Restore", true, ""]])) return;
+    await learnCall(`subjects/${L.s.id}/pages/${p.id}/restore`, "POST", { version: chosen.version });
+    await reloadSubject();
+    L.ta.value = lpage(p.id).text;
+    L.base[p.id] = { rev: lpage(p.id).rev, text: L.ta.value };
+    learnStatus();
+  }
+
   // ---------------------------------------------------------------- dialogs
   function modal(title, body, buttons, full) {
     return new Promise((resolve) => {
@@ -965,13 +1271,14 @@
     await submit();
   });
   $("back").onclick = () => {
-    if (S.session) history.back();
+    if (S.session || L.s) history.back();
     else if (S.showArchived) { S.showArchived = false; showList(); }
   };
-  window.onpopstate = () => { if (S.session) showList(); };
+  window.onpopstate = () => { if (L.s) closeSubject(); else if (S.session) showList(); };
   $("archived").onclick = () => { S.showArchived = !S.showArchived; showList(); };
-  $("refresh").onclick = guard(async () => { if (S.session) await reload(S.session.id); else await loadSessions(); });
+  $("refresh").onclick = guard(async () => { if (L.s) await reloadSubject(); else if (S.session) await reload(S.session.id); else await loadSessions(); });
   $("new").onclick = guard(async () => {
+    if (S.tab === "learn") return newSubject();
     const d = (await rpc("new_session", S.tab ? { engine: S.tab } : {})).session;
     history.pushState({ session: d.id }, "");
     await openSession(d.id, false);
@@ -985,7 +1292,8 @@
     });
   }
   setInterval(() => { if (S.generatingSince && S.session) renderChat(); }, 1000);
-  setInterval(() => { if (!S.session) loadSessions().catch(() => {}); }, 20000);
+  setInterval(() => { if (!S.session && !L.s) loadSessions().catch(() => {}); }, 20000);
+  addEventListener("beforeunload", (e) => { if (L.dirty) e.preventDefault(); });
 
   (async () => {
     if (!TOKEN) {
@@ -994,15 +1302,17 @@
       return;
     }
     try {
-      S.info = await rpc("info");
+      S.info = LEARN_ONLY ? { host: "lllm", engine: "learn", engines: [], learn: true } : await rpc("info");
+      if (LEARN_ONLY) S.tab = "learn";
     } catch (e) {
       setState(e.message, "err");
       $("list").replaceChildren(el("div", "empty", e.message));
       return;
     }
-    const engines = S.info.engines || [];
-    if (engines.length > 1 && !engines.includes(S.tab)) S.tab = engines.includes(S.info.engine) ? S.info.engine : engines[0];
-    if (engines.length < 2) S.tab = null;
+    const engines = tabList();
+    if (LEARN_ONLY) S.tab = "learn";
+    else if (engines.length > 1 && !engines.includes(S.tab)) S.tab = engines.includes(S.info.engine) ? S.info.engine : engines[0];
+    if (engines.length < 2 && !LEARN_ONLY) S.tab = null;
     showList();
     if (START) openSession(START).catch((e) => notice(e.message));
   })();

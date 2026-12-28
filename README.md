@@ -154,6 +154,12 @@ it is ready (Replicate's links expire after about an hour); tap ▶ to play it, 
 Movies/lllm. Put the Replicate token in `~/.config/lllm/replicate.token` (or `REPLICATE_API_TOKEN`)
 on the server only. The Replicate code is ported from `vm.py` in the videomaker project.
 
+### Learn
+
+The personal web console has a **Learn** tab: subjects with My notes, Learning notes, About me and
+material, edited live together with the Fastlearn app. Fastlearn gets a token that reaches only this
+(`web/lllm_web.py tokens --learn add fastlearn`). Contract: [docs/LEARN.md](docs/LEARN.md).
+
 ### Videomaker
 
 The Videos tab sends your words straight to the video model. The Videomaker tab talks to a Claude Code
