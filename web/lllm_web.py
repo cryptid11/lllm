@@ -19,7 +19,7 @@ the engines in the relay config's "web_guest": {"engines": [...]} (default: plai
 without tools, and images). Agents (OpenCode, Pi) are never offered there: they run
 commands on this machine.
 
-Learn (personal instance only): subjects with live-edited text pages, shared with the Fastlearn
+Learn (personal instance only, off unless "learn": {"enabled": true} in the relay config): subjects with live-edited text pages, shared with the Fastlearn
 app under /api/learn/ (docs/LEARN.md). Learn tokens (default ~/.config/lllm/web_learn_tokens,
 `tokens --learn ...`) reach only /api/learn/; personal tokens reach it too.
 
@@ -221,8 +221,9 @@ class App:
         self.streams = Streams()
         self.guest = guest
         self.learn = None
-        if not guest:  # the friends' instance never gets it
-            folder = os.environ.get("LLLM_LEARN_DIR") or (self.engine.cfg.get("learn") or {}).get("dir")
+        learn_cfg = self.engine.cfg.get("learn") or {}
+        if learn_cfg.get("enabled") and not guest:  # off unless turned on; the friends' instance never gets it
+            folder = os.environ.get("LLLM_LEARN_DIR") or learn_cfg.get("dir")
             self.learn = learn.Learn(folder or "~/.local/share/lllm/learn")
         wanted = (self.engine.cfg.get("web_guest") or {}).get("engines", ["builtin", "image"])
         self.guest_engines = [e for e in wanted if e in GUEST_ENGINES and (e == "builtin" or e in self.engine.engines)]

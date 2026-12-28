@@ -6,6 +6,12 @@ and any number of `material` pages. The web page's Learn tab edits them, saving 
 the Fastlearn app reads and writes the same pages; each side sees the other's changes within a second
 or two. Code: `web/learn.py`; tests: `relay/tests/test_learn.py`.
 
+## Turning it on
+
+It is off by default. In the relay config (`~/.config/lllm/config.json`) add
+`"learn": {"enabled": true}` and restart the personal instance (`web/run.sh`); without it, `/api/learn/`
+answers 404 and the page shows no Learn tab.
+
 ## Access
 
 Every call needs `Authorization: Bearer <64 hex>`. A **learn token** reaches only `/api/learn/`

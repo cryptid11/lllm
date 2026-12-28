@@ -156,7 +156,8 @@ on the server only. The Replicate code is ported from `vm.py` in the videomaker 
 
 ### Learn
 
-The personal web console has a **Learn** tab: subjects with My notes, Learning notes, About me and
+The personal web console can have a **Learn** tab (off by default: `"learn": {"enabled": true}` in the
+relay config): subjects with My notes, Learning notes, About me and
 material, edited live together with the Fastlearn app. Fastlearn gets a token that reaches only this
 (`web/lllm_web.py tokens --learn add fastlearn`). Contract: [docs/LEARN.md](docs/LEARN.md).
 

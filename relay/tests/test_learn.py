@@ -30,7 +30,7 @@ class LearnTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
         cfg = {"engine": "builtin", "providers": {"local": {"type": "ollama", "base_url": "http://127.0.0.1:9"}},
-               "default_provider": "local", "sessions_dir": str(root / "sessions"), "learn": {"dir": str(root / "learn")}}
+               "default_provider": "local", "sessions_dir": str(root / "sessions"), "learn": {"enabled": True, "dir": str(root / "learn")}}
         (root / "config.json").write_text(json.dumps(cfg))
         for folder, label in (("personal", "rod"), ("learn", "phone"), ("guest", "friend")):
             (root / "t" / folder).mkdir(parents=True)
@@ -78,6 +78,21 @@ class LearnTest(unittest.TestCase):
         for who in ("friend", "phone", "rod"):
             self.assertEqual(self.call("GET", "/api/learn/subjects", who=who, port=self.guest)[0], 404)
         self.assertTrue(self.call("POST", "/api/rpc", {"op": "info"}, who="rod")[1]["data"]["learn"])
+
+    def test_off_unless_enabled(self):
+        cfg = json.loads((self.root / "config.json").read_text())
+        cfg["learn"] = {"dir": cfg["learn"]["dir"]}  # no "enabled"
+        (self.root / "off.json").write_text(json.dumps(cfg))
+        port = free_port()
+        off = subprocess.Popen([sys.executable, str(WEB), "serve", "--port", str(port)],
+                               env={**self.env, "LLLM_CONFIG": str(self.root / "off.json")})
+        try:
+            wait_port(port)
+            self.assertEqual(self.call("GET", "/api/learn/subjects", who="rod", port=port)[0], 404)
+            self.assertFalse(self.call("POST", "/api/rpc", {"op": "info"}, who="rod", port=port)[1]["data"]["learn"])
+        finally:
+            off.terminate()
+            off.wait()
 
     def test_pages_revs_conflicts_and_exact_text(self):
         s = self.subject("  Deutsch  ")

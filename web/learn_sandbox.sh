@@ -12,7 +12,7 @@ mkdir -p "$DATA/tokens" "$DATA/learn-tokens"
 chmod 600 "$DATA"/tokens/* "$DATA"/learn-tokens/*
 cat > "$DATA/config.json" <<J
 {"engine": "builtin", "providers": {"local": {"type": "ollama", "base_url": "http://127.0.0.1:9"}},
- "default_provider": "local", "sessions_dir": "$DATA/sessions", "learn": {"dir": "$DATA/learn"}}
+ "default_provider": "local", "sessions_dir": "$DATA/sessions", "learn": {"enabled": true, "dir": "$DATA/learn"}}
 J
 echo "data:        $DATA"
 echo "learn link:  http://127.0.0.1:$PORT/#t=$(cat "$DATA/learn-tokens/app")&learn=1"
