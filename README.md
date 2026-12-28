@@ -161,6 +161,11 @@ relay config): subjects with My notes, Learning notes, About me and
 material, edited live together with the Fastlearn app. Fastlearn gets a token that reaches only this
 (`web/lllm_web.py tokens --learn add fastlearn`). Contract: [docs/LEARN.md](docs/LEARN.md).
 
+Each subject can also have a **Tutor** chat (off by default: `"tutor": {"enabled": true}` inside `"learn"`):
+the same tutor as Fastlearn's, typed instead of spoken. It calls the Claude API directly (Claude Haiku 5.5,
+key in `~/.config/lllm/anthropic.key`, `pip install --user --break-system-packages anthropic`), writes on
+My notes when asked, and works the questions into Learning notes. See "The tutor" in docs/LEARN.md.
+
 ### Videomaker
 
 The Videos tab sends your words straight to the video model. The Videomaker tab talks to a Claude Code

@@ -70,6 +70,7 @@ class Learn:
         self.root = Path(root).expanduser()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.cond = threading.Condition()
+        self.on_delete = []  # called with the subject id after a delete, outside the lock
         self.subjects, self.histories = {}, {}
         for path in self.root.glob("*.json"):
             if SUBJECT_ID_RE.fullmatch(path.stem):
@@ -222,7 +223,9 @@ class Learn:
                 except FileNotFoundError:
                     pass
             self.cond.notify_all()
-            return {"deleted": sid}
+        for hook in self.on_delete:
+            hook(sid)
+        return {"deleted": sid}
 
     def put_page(self, sid, pid, body, writer):
         """Replaces a page's text (needs `base`, the page rev it was edited from) and/or a material title."""

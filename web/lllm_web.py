@@ -20,7 +20,8 @@ without tools, and images). Agents (OpenCode, Pi) are never offered there: they 
 commands on this machine.
 
 Learn (personal instance only, off unless "learn": {"enabled": true} in the relay config): subjects with live-edited text pages, shared with the Fastlearn
-app under /api/learn/ (docs/LEARN.md). Learn tokens (default ~/.config/lllm/web_learn_tokens,
+app under /api/learn/ (docs/LEARN.md). With "tutor": {"enabled": true} inside "learn", a typed chat
+with Fastlearn's tutor per subject (web/tutor.py, /api/tutor, browser tokens only). Learn tokens (default ~/.config/lllm/web_learn_tokens,
 `tokens --learn ...`) reach only /api/learn/; personal tokens reach it too.
 
     lllm_web.py [--guest] serve [--port 18772] [--bind ADDRESS]
@@ -43,6 +44,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import learn  # noqa: E402
+import tutor  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
@@ -225,6 +227,10 @@ class App:
         if learn_cfg.get("enabled") and not guest:  # off unless turned on; the friends' instance never gets it
             folder = os.environ.get("LLLM_LEARN_DIR") or learn_cfg.get("dir")
             self.learn = learn.Learn(folder or "~/.local/share/lllm/learn")
+        self.tutor = None
+        tutor_cfg = learn_cfg.get("tutor") or {}
+        if self.learn is not None and tutor_cfg.get("enabled"):  # off unless turned on too
+            self.tutor = tutor.Tutor(self.learn, tutor_cfg, self.learn.root / "tutor")
         wanted = (self.engine.cfg.get("web_guest") or {}).get("engines", ["builtin", "image"])
         self.guest_engines = [e for e in wanted if e in GUEST_ENGINES and (e == "builtin" or e in self.engine.engines)]
 
@@ -236,7 +242,7 @@ class App:
             return self._guest_rpc(op, req, label)
         result = getattr(self.ops, f"op_{op}")(None, req)
         if op == "info":
-            result = {**result, "learn": self.learn is not None}
+            result = {**result, "learn": self.learn is not None, "tutor": self.tutor is not None}
         return result
 
     def own(self, sid, label):
@@ -407,6 +413,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail(e)
         return self._send(status, result)
 
+    def _tutor(self, method, u, body=b""):
+        """/api/tutor: the tutor chat of a Learn subject (web/tutor.py). Browser tokens only."""
+        app = self.server.app
+        if app.tutor is None:
+            return self._send(404, {"error": "not found"})
+        if not self._authed():
+            return None
+        try:
+            req = json.loads(body or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("expected a JSON object")
+        except ValueError as e:
+            return self._send(400, {"error": f"bad request: {e}"})
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try:
+            status, result = tutor.route(app.tutor, method, q, req)
+        except (tutor.TutorError, learn.LearnError) as e:
+            return self._send(e.status, {"error": str(e)})
+        except Exception as e:
+            return self._fail(e)
+        return self._send(status, result)
+
     def _body(self):
         """Reads the request body (always, before any answer: see do_POST). None if too large."""
         try:
@@ -438,6 +466,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         if u.path.startswith("/api/learn/") and self.command == "GET":
             return self._learn("GET", u)
+        if u.path == "/api/tutor" and self.command == "GET":
+            return self._tutor("GET", u)
         if u.path in STATIC:
             name, ctype = STATIC[u.path]
             try:
@@ -487,6 +517,8 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if u.path.startswith("/api/learn/"):
             return self._learn("POST", u, body)
+        if u.path == "/api/tutor":
+            return self._tutor("POST", u, body)
         if not u.path.startswith("/api/"):
             return self._send(404, {"error": "not found"})
         if not self._authed():

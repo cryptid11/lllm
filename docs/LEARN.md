@@ -65,3 +65,38 @@ The link opens a Learn-only page in a browser; Fastlearn reads the token from it
 
 `web/learn_sandbox.sh [PORT] [DATA_DIR]` starts a throwaway copy on 127.0.0.1 with its own data and
 tokens, and prints a learn link and a full browser link.
+
+## The tutor
+
+A typed chat per subject with the same tutor Fastlearn speaks with (`web/tutor.py`, tests
+`relay/tests/test_tutor.py`). It is for rod's browser only: learn tokens get 401 on `/api/tutor`, so
+nothing in the contract above changes, and the chat isn't shown in Fastlearn.
+
+Turning it on, in the relay config, then restart the personal instance:
+
+    "learn": {"enabled": true, "tutor": {"enabled": true}}
+
+Optional keys inside `"tutor"`: `model` (default `claude-haiku-5-5`), `daily_usd` (cap per day, default
+1.0), `idle_minutes` (default 15), `prompts` (default `~/testtemp/fastlearn/tutor`), `key_file` (default
+`~/.config/lllm/anthropic.key`, one line, mode 600). It needs the `anthropic` Python package.
+
+- **Prompt:** Fastlearn's files, read for every question, in the order of its `tutor/README.md`:
+  `typed.md`, `learning.md`, `writing.md` (with `{subject}` and `{language}`, the browser's language),
+  then the material, About me + Learning notes, and My notes, each read fresh. Cache breakpoints: one hour
+  after the material and after the notes, five minutes after My notes and after the conversation.
+  Model settings as in the app: effort `low`, `max_tokens` 8000, streaming.
+- **Writing:** `<note>` and `<change>` tags in an answer are carried out on My notes as soon as they
+  close (writer `web:tutor`, shown as "Tutor" in History) and taken out of what is shown; the answer
+  goes back to Claude with its tags. A change whose old words aren't on the page exactly once changes
+  nothing and the chat says so.
+- **Learning notes:** after 15 minutes without a question, on "New chat", or when another subject is
+  opened, the questions since the last update go to Claude with `notes.md`, and the answer replaces
+  Learning notes (an earlier version is kept). If the page changed meanwhile it is done again from the
+  changed page; on failure the questions are kept (the last 80) and it is tried again 10 minutes later.
+- **Storage and money:** chats in `<learn dir>/tutor/<subject id>.json`, gone with the subject. What
+  each call costs is added up per day in `tutor/spend.json`; at `daily_usd` new questions are refused
+  until the next day.
+- **Routes** (browser token): `GET /api/tutor?subject=<id>[&v=<version>&wait=20]` returns the chat
+  (`v`, `busy`, `partial`, `pending`, `messages` with `role`, `shown`, `writes`, `end`), long-polling
+  when `v` is given. `POST /api/tutor` with `op`: `ask` (`subject`, `text`, `language`, `key`),
+  `cancel`, `new`, `opened`.

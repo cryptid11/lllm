@@ -848,8 +848,9 @@
     ta.spellcheck = true;
     ta.addEventListener("input", () => { L.dirty = true; learnStatus(); clearTimeout(L.timer); L.timer = setTimeout(guard(learnSave), 800); });
     L.ta = ta;
-    v.replaceChildren(el("nav", "lpages"), el("div", "lbar"), ta);
+    v.replaceChildren(el("nav", "lpages"), el("div", "lbar"), ta, buildTutor());
     selectPage("notes", true);
+    if (tutorOn()) tutorApi("POST", { op: "opened", subject: id }).catch(() => {}); // other subjects' questions go into their notes
     setState("live · changes from Fastlearn appear here", "ok");
     learnPoll(L.gen);
   }
@@ -857,6 +858,7 @@
   async function closeSubject() {
     await learnFlush().catch(() => {});
     L.gen++;
+    T.gen++;
     L.s = null;
     showList();
   }
@@ -869,6 +871,14 @@
 
   async function selectPage(id, first) {
     if (!first) await learnFlush();
+    if (id === "tutor" && tutorOn()) {
+      L.page = "tutor";
+      L.dirty = false;
+      showTutor(true);
+      learnChrome();
+      return;
+    }
+    showTutor(false);
     const p = lpage(id) || lpage("notes");
     L.page = p.id;
     L.dirty = false;
@@ -887,7 +897,8 @@
     $("title").textContent = L.s.name;
     const v = $("learnview");
     const chips = v.querySelector(".lpages");
-    chips.replaceChildren(...L.s.pages.map((p) => {
+    const tabs = [...(tutorOn() ? [{ id: "tutor", title: "Tutor" }] : []), ...L.s.pages];
+    chips.replaceChildren(...tabs.map((p) => {
       const b = el("button", p.id === L.page ? "on" : "", p.title);
       b.onclick = guard(() => selectPage(p.id));
       return b;
@@ -911,6 +922,7 @@
 
   function learnStatus(error) {
     const bar = $("learnview").querySelector(".lbar");
+    if (bar && L.page === "tutor") return tutorBar(bar);
     const p = lpage(L.page);
     if (!bar || !p) return;
     const state = error ? el("span", "grow err", error)
@@ -979,7 +991,7 @@
     const known = new Map(L.s.pages.map((p) => [p.id, p]));
     L.s.pages = d.pages.map((sp) => known.get(sp.id) || { ...sp, text: sp.text || "" });
     d.pages.forEach((sp) => { if (!L.base[sp.id]) L.base[sp.id] = { rev: sp.rev, text: sp.text || "" }; else mergeRemote(sp); });
-    if (!lpage(L.page)) { notice("This page was deleted elsewhere."); L.dirty = false; selectPage("notes", true); return; }
+    if (L.page !== "tutor" && !lpage(L.page)) { notice("This page was deleted elsewhere."); L.dirty = false; selectPage("notes", true); return; }
     learnChrome();
   }
 
@@ -1026,6 +1038,142 @@
     while (L.saving) await sleep(100);
   }
 
+  // The tutor: a typed chat with Fastlearn's tutor about the open subject (web/tutor.py). It reads
+  // the pages fresh for every question and writes on My notes when asked to.
+  const T = { v: null, view: null, gen: 0, box: null, list: null, input: null, send: null, stick: true, error: null };
+  const tutorOn = () => !LEARN_ONLY && !!(S.info && S.info.tutor);
+  async function tutorApi(method, body, query = "") {
+    const r = await fetch("/api/tutor" + query, { method, headers: { ...AUTH, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+  function tutorLanguage() {
+    try { return new Intl.DisplayNames(["en"], { type: "language" }).of((navigator.language || "en").split("-")[0]) || "English"; }
+    catch (_) { return "English"; }
+  }
+
+  function buildTutor() {
+    const box = el("div", "tchat");
+    box.hidden = true;
+    const list = el("div", "log tmsgs");
+    const form = el("form", "composer tcompose");
+    const input = el("textarea");
+    input.rows = 1;
+    input.placeholder = "Ask the tutor…";
+    input.enterKeyHint = "send";
+    const send = el("button", "send", "➤");
+    send.type = "submit";
+    send.setAttribute("aria-label", "Send");
+    form.append(input, send);
+    form.onsubmit = (e) => { e.preventDefault(); guard(tutorSend)(); };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); guard(tutorSend)(); }
+    });
+    list.addEventListener("scroll", () => { T.stick = list.scrollHeight - list.scrollTop - list.clientHeight < 40; });
+    box.append(list, form);
+    Object.assign(T, { box, list, input, send, view: null, v: null, error: null });
+    return box;
+  }
+
+  function showTutor(on) {
+    if (!T.box) return;
+    T.box.hidden = !on;
+    L.ta.hidden = on;
+    T.gen++;
+    if (on) { T.stick = true; T.v = null; renderTutor(); tutorPoll(T.gen); }
+  }
+
+  async function tutorPoll(gen) {
+    let failures = 0;
+    while (L.s && gen === T.gen) {
+      let r;
+      try {
+        r = await tutorApi("GET", null, `?subject=${L.s.id}&wait=20` + (T.v === null ? "" : `&v=${T.v}`));
+        failures = 0;
+      } catch (e) {
+        if (gen !== T.gen) return;
+        T.error = "reconnecting…";
+        renderTutor();
+        await sleep(Math.min(10000, 1000 * ++failures));
+        continue;
+      }
+      if (gen !== T.gen) return;
+      if (r.status >= 400) { T.error = r.body.error || "HTTP " + r.status; renderTutor(); await sleep(5000); continue; }
+      const was = T.error;
+      T.error = null;
+      if (r.body.unchanged) { if (was) renderTutor(); continue; }
+      T.v = r.body.v;
+      if (!T.view || r.body.v >= T.view.v) T.view = r.body;
+      renderTutor();
+    }
+  }
+
+  function renderTutor() {
+    if (!T.box || T.box.hidden || !L.s) return;
+    const d = T.view || { messages: [], busy: false };
+    const nodes = [];
+    if (!d.messages.length && !d.busy) {
+      nodes.push(el("div", "welcome", `Ask anything about ${L.s.name}. The tutor reads your material, About me, Learning notes and My notes, `
+        + "and writes on My notes when you ask it to. What you ask here goes into the Learning notes, so Fastlearn knows it too."));
+    }
+    const say = (text, streaming) => {
+      const s = el("div", "say" + (streaming ? " streaming" : ""));
+      s.append(el("span", "bullet", "●"), markdown(text));
+      return s;
+    };
+    d.messages.forEach((m) => {
+      if (m.role === "user") return nodes.push(el("div", "user", m.shown));
+      if (m.role === "error") return nodes.push(el("div", "tail err", m.shown));
+      const a = el("div", "asst");
+      if (m.shown) a.append(say(m.shown));
+      (m.writes || []).forEach((w) => a.append(el("div", "tail" + (w.ok ? "" : " err"),
+        w.ok ? (w.kind === "note" ? "Written on My notes" : "Changed on My notes") : "My notes not changed: " + w.why)));
+      const end = { stopped: "Stopped", cut: "The answer was too long and was cut off here.", refused: "Claude declined to answer this." }[m.end];
+      if (end) a.append(el("div", "tail err", end));
+      nodes.push(a);
+    });
+    if (d.busy) { const a = el("div", "asst"); a.append(say(d.partial || "…", true)); nodes.push(a); }
+    if (T.error) nodes.push(el("div", "tail err", T.error));
+    T.list.replaceChildren(...nodes);
+    if (T.stick) T.list.scrollTop = T.list.scrollHeight;
+    T.send.textContent = d.busy ? "■" : "➤";
+    T.send.classList.toggle("stop", !!d.busy);
+    T.send.setAttribute("aria-label", d.busy ? "Stop" : "Send");
+    learnStatus();
+  }
+
+  function tutorBar(bar) {
+    const d = T.view || {};
+    const info = el("span", "grow", d.busy ? "answering…" : d.pending
+      ? `${d.pending} question${d.pending > 1 ? "s" : ""} not yet in Learning notes` : "writes on My notes when you ask");
+    const fresh = el("button", "", "New chat");
+    fresh.onclick = guard(async () => {
+      if (!confirm("Start a new chat? What you asked so far goes into the Learning notes first.")) return;
+      const r = await tutorApi("POST", { op: "new", subject: L.s.id });
+      if (r.status >= 400) throw new Error(r.body.error || "HTTP " + r.status);
+    });
+    bar.replaceChildren(info, fresh);
+  }
+
+  async function tutorSend() {
+    if (T.view && T.view.busy) {
+      await tutorApi("POST", { op: "cancel", subject: L.s.id });
+      return;
+    }
+    const text = T.input.value.trim();
+    if (!text) return;
+    const body = { op: "ask", subject: L.s.id, text, language: tutorLanguage(), key: learnKey() };
+    let r;
+    for (let i = 0; ; i++) { // the same key: a question resent after a lost answer isn't asked twice
+      try { r = await tutorApi("POST", body); break; } catch (e) { if (i >= 2) throw e; await sleep(1500); }
+    }
+    if (r.status >= 400) throw new Error(r.body.error || "HTTP " + r.status);
+    T.input.value = "";
+    T.stick = true;
+    if (!T.view || r.body.v > T.view.v) T.view = r.body; // the live connection may already have newer
+    renderTutor();
+  }
+
   async function learnPoll(gen) {
     let failures = 0;
     while (L.s && gen === L.gen) {
@@ -1058,7 +1206,7 @@
     const picked = new Promise((resolve) => {
       versions.forEach((v) => {
         const b = el("button", "choice");
-        const who = (v.writer || "").startsWith("learn:") ? "Fastlearn" : "web";
+        const who = (v.writer || "").startsWith("learn:") ? "Fastlearn" : v.writer === "web:tutor" ? "Tutor" : "web";
         b.append(el("span", "s", `${ago(v.at)} · ${who} · ${v.chars.toLocaleString()} chars`), document.createElement("br"),
           (v.preview || "(empty)").slice(0, 160));
         b.onclick = () => { chosen = v; $("modal").hidden = true; resolve(); };
